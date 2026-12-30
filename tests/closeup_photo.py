@@ -48,12 +48,9 @@ def main():
         page.on('pageerror', lambda e: errors.append(str(e)))
         page.goto(f'http://127.0.0.1:{port}/index.html')
         page.wait_for_function('window.bonesim && window.bonesim.rig', timeout=60000)
-        page.evaluate(f"() => {{ window.bonesim.setMode('cam'); window.bonesim.setStyle('{style}'); }}")
-        page.select_option('#camSource', 'camera')
-        if page.is_checked('#camMirror'):
-            page.click('#camMirror')
-        page.select_option('#camModel', 'full')
-        page.click('#camStart')
+        page.click('#introStart')
+        page.wait_for_function("document.body.dataset.state === 'live'", timeout=60000)
+        page.evaluate(f"() => {{ window.bonesim.setStyle('{style}'); const m = document.getElementById('camMirror'); if (m.checked) m.click(); }}")
         page.wait_for_timeout(40000)
         status = page.inner_text('#camStatus')
         info = page.evaluate("""() => { const r = window.bonesim.cam.last; if (!r) return null;

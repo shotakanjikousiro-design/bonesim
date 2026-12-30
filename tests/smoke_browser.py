@@ -50,6 +50,20 @@ def anat():
             'neck': {'flexion': 0, 'lateralBend': 0, 'axialRotation': 0}, 'left': limb(), 'right': limb()}
 
 
+# screen position of the middle of a bone on the camera picture
+PROJECT = """(seg) => { const b = window.bonesim, T = b.THREE, v = document.getElementById('viewport').getBoundingClientRect();
+    const c = b.cam.pickCamera({ clientX: v.left + v.width * 0.4, clientY: v.top + v.height * 0.5 }); const m = b.rig.segments[seg].meshes[0];
+    m.geometry.computeBoundingBox(); const p = m.geometry.boundingBox.getCenter(new T.Vector3()).applyMatrix4(m.matrixWorld).project(c.camera);
+    return [c.rect.left + (p.x + 1) / 2 * c.rect.width, c.rect.top + (1 - p.y) / 2 * c.rect.height]; }"""
+failed = []
+
+
+def check(name, ok, detail=''):
+    print('PASS' if ok else 'FAIL', name, detail)
+    if not ok:
+        failed.append(name)
+
+
 def main():
     os.makedirs(DOCS, exist_ok=True)
     httpd, port = serve()
@@ -61,7 +75,7 @@ def main():
             '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist',
             '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'])
 
-        def open_page(w, h, mobile=False):
+        def open_page(w, h, mobile=False, sim=True):
             ctx = browser.new_context(viewport={'width': w, 'height': h}, device_scale_factor=2 if mobile else 1,
                                       is_mobile=mobile, has_touch=mobile)
             page = ctx.new_page()
@@ -70,6 +84,9 @@ def main():
             page.goto(url)
             page.wait_for_function('window.bonesim && window.bonesim.rig', timeout=60000)
             page.wait_for_timeout(500)
+            if sim:
+                page.click('#toSim')
+                page.wait_for_timeout(300)
             return page
 
         def shot(page, name, pose=None, view=None, style='xray', extra=''):
@@ -133,30 +150,49 @@ def main():
             page.evaluate("() => { const b = window.bonesim; b.sim.setPose({}); b.setView('front', true); b.showPick('radius_R'); }")
             page.wait_for_timeout(500)
             page.screenshot(path=os.path.join(DOCS, 'screenshot_sim_pick.png'))
-        # camera mode with the synthetic demo source (no camera / no MediaPipe needed)
+        page.context.close()
+
+        # camera screen: start page, synthetic demo (no camera needed), tapping a bone, still picture, fake webcam
         if not only or 'cam' in only:
-            page.evaluate("() => { window.bonesim.setMode('cam'); window.bonesim.setStyle('xray'); }")
-            page.select_option('#camSource', 'demo')
-            page.click('#camStart')
+            page = open_page(1280, 800, sim=False)
+            page.screenshot(path=os.path.join(DOCS, 'screenshot_camera_start.png'))
+            page.click('#introDemo')
             page.wait_for_timeout(2500)
             page.screenshot(path=os.path.join(DOCS, 'screenshot_camera_demo.png'))
-            page.click('#camSide3D')
+            check('demo recognised', '全身' in page.inner_text('#camStatus'), page.inner_text('#camStatus'))
+            for mirror in (True, False):
+                xy = page.evaluate(PROJECT, 'femur_L')
+                page.mouse.click(*xy)
+                page.wait_for_timeout(200)
+                name = page.inner_text('#pickInfo b')
+                check(f'tapping the left femur (mirror {mirror})', '大腿骨' in name and '左' in name, name)
+                page.click('#openSheet')
+                page.set_checked('#camMirror', not mirror)
+                page.click('#closeSheet')
+                page.wait_for_timeout(400)
+            page.click('#pickInfo .close')
+            page.click('#shutter')
+            page.wait_for_selector('#review[open]')
+            size = page.evaluate("async () => { const i = document.getElementById('reviewImg'); await i.decode(); return [i.naturalWidth, i.naturalHeight]; }")
+            check('still picture has the size of the camera frame', size == [640, 480], str(size))
+            page.click('#reviewClose')
+            page.click('#openSheet')
+            page.set_checked('#camSide3D', True)
+            page.click('#closeSheet')
             page.wait_for_timeout(1500)
             page.screenshot(path=os.path.join(DOCS, 'screenshot_camera_demo_side3d.png'))
-            page.click('#camSide3D')
-            page.click('#camMirror')
-            page.evaluate("() => window.bonesim.setStyle('bone')")
-            page.wait_for_timeout(1200)
-            page.screenshot(path=os.path.join(DOCS, 'screenshot_camera_demo_mirror_bone.png'))
-            page.click('#camMirror')
-            print('camera status:', page.inner_text('#camStatus'), page.inner_text('#camFps'))
             # real webcam path with chrome's fake device (MediaPipe on a test pattern: no person expected)
+            page.click('#openSheet')
+            page.set_checked('#camSide3D', False)
             page.select_option('#camSource', 'camera')
             page.click('#camStart')
-            page.wait_for_timeout(20000)
+            page.wait_for_function("document.body.dataset.state === 'live'", timeout=60000)
+            page.wait_for_timeout(15000)
+            check('no person → hint on screen', page.is_visible('#coach'), page.inner_text('#coach'))
             page.screenshot(path=os.path.join(DOCS, 'screenshot_camera_fakecam.png'))
-            print('fake camera status:', page.inner_text('#camStatus'), page.inner_text('#camFps'))
-            page.evaluate("() => window.bonesim.setMode('sim')")
+            page.click('#toSim')
+            page.wait_for_timeout(500)
+            check('leaving the camera screen stops the camera', page.evaluate("document.getElementById('video').srcObject === null"))
         page.context.close()
 
         # mobile
@@ -165,9 +201,9 @@ def main():
             m.evaluate("() => window.bonesim.sim.startPreset('pronation')")
             m.wait_for_timeout(1800)
             m.screenshot(path=os.path.join(DOCS, 'screenshot_mobile_sim.png'))
-            m.evaluate("() => window.bonesim.setMode('cam')")
-            m.select_option('#camSource', 'demo')
-            m.click('#camStart')
+            m.click('#toCam')
+            m.wait_for_timeout(600)
+            m.click('#introDemo')
             m.wait_for_timeout(1500)
             m.screenshot(path=os.path.join(DOCS, 'screenshot_mobile_cam.png'))
             print('saved mobile screenshots')
@@ -183,8 +219,9 @@ def main():
     real = [e for e in errors if e not in benign]
     for e in real:
         print('ERROR', e)
-    print('SMOKE', 'FAIL' if real else 'PASS', f'({len(real)} console/page errors)')
-    sys.exit(1 if real else 0)
+    bad = real or failed
+    print('SMOKE', 'FAIL' if bad else 'PASS', f'({len(real)} console/page errors, {len(failed)} failed checks)')
+    sys.exit(1 if bad else 0)
 
 
 if __name__ == '__main__':

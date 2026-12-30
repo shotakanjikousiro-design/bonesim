@@ -24,7 +24,7 @@ export function landmarkOk(l, minVis = 0.6, margin = 0.01) {
 }
 
 export const FRAMINGS = {
-  full: { label: '全身' }, upper: { label: '上半身' }, headShoulders: { label: '顔・肩' },
+  full: { label: '全身' }, upper: { label: '上半身' }, lower: { label: '下半身' }, headShoulders: { label: '顔・肩' },
   face: { label: '顔' }, hand: { label: '手' }, none: { label: '—' },
 };
 
@@ -53,10 +53,11 @@ export function classifyFraming(lm2d, hands = [], hasFace = false) {
   }
   // a hand alone → 'hand'. With a face / shoulders in view the framing describes the body and the
   // hand bones are simply drawn on top (face and hand are shown together).
-  if (handSize > 0 && !shoulders && !face && !hasFace) return 'hand';
+  if (handSize > 0 && !shoulders && !hips && !face && !hasFace) return 'hand';
   if (shoulders && hips && legs) return 'full';
   if (shoulders && hips) return 'upper';
   if (shoulders) return 'headShoulders';
+  if (hips && legs && !hasFace) return 'lower'; // pelvis to feet, head and shoulders above the picture
   if (face || hasFace) return 'face';
   return 'none';
 }

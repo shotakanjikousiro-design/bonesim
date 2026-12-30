@@ -13,7 +13,7 @@ import { createPipeline } from '../src/tracking/pipeline.js';
 import { classifyFraming, defaultFovY, HEAD_MODEL, fitHeadFromFace, jawAngleFromBlendshape } from '../src/tracking/closeup.js';
 import { FACE_ANCHORS, FACE_TO_SKULL, FACE_DEPTH_SCALE } from '../src/tracking/faceModel.js';
 import { mul, apply, axisAngle, rotationAngleBetween, mulN } from '../src/tracking/math3.js';
-import { computeAlignment } from '../src/tracking/alignment.js';
+import { createOverlay } from '../src/app/overlay.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const rigData = JSON.parse(fs.readFileSync(path.join(ROOT, 'assets/rig.json'), 'utf8'));
@@ -57,22 +57,11 @@ function faceFromHeadModel(fr, pose, { camDistance = 2.8, center = [0.5, 0.55] }
   for (const [k, a] of Object.entries(set)) Object.assign(fr.landmarks[k], at(a));
 }
 
-/** put the rig in the camera frame the way cameraMode does for perspective framings */
-function placeRig(res, { useHead = true, useHands = false } = {}) {
-  rig.scaleToDims(res.dims);
-  rig.setPose(res.pose, { useRoot: true });
-  let T = new THREE.Vector3();
-  if (res.framing !== 'hand') {
-    const al = res.alignment;
-    if (al?.valid && al.nFit >= 2) T.fromArray(al.perspective.position);
-    else if (res.head) T.fromArray(res.head.ao).sub(rig.rootLocalPosition('skull'));
-  }
-  rig.root.matrixAutoUpdate = false; rig.root.matrix.makeTranslation(T.x, T.y, T.z); rig.root.updateMatrixWorld(true);
-  const cu = {};
-  if (useHead && res.head) cu.head = { ao: new THREE.Vector3().fromArray(res.head.ao).sub(T).toArray(), quaternion: res.head.quaternion };
-  if (useHands) { cu.hands = {}; for (const h of res.hands) if (h.cameraPoints) cu.hands[h.side] = h.cameraPoints.map((p) => [p[0] - T.x, p[1] - T.y, p[2] - T.z]); }
-  rig.setCloseup(Object.keys(cu).length ? cu : null); rig.root.updateMatrixWorld(true);
-  return T;
+/** put the rig in the camera frame the way the camera screen does */
+function placeRig(res) {
+  const ov = createOverlay({ rig }); const v = ov.solve(res);
+  rig.root.matrixAutoUpdate = false; rig.root.matrix.makeTranslation(v.T.x, v.T.y, v.T.z); rig.root.updateMatrixWorld(true);
+  return v;
 }
 const world = (segId) => new THREE.Vector3().setFromMatrixPosition(rig.segments[segId].group.matrixWorld);
 /** projected horizontal width (px) of the skull at the ear (Frankfort) level */
@@ -109,7 +98,7 @@ function faceError(lm) {
   check('framing = 顔・肩 (headShoulders)', res.framing === 'headShoulders' && classifyFraming(L, []) === 'headShoulders', res.framing);
   check('auto dims not learned from the close-up', res.dimsSource === 'default', res.dimsSource);
   check('alignment fitted only to visible in-image joints', res.alignment?.nFit >= 2 && res.alignment.nFit <= 6, `nFit ${res.alignment?.nFit}`);
-  const T = placeRig(res);
+  const view = placeRig(res);
   const earPx = d2(px(L[7]), px(L[8]));
   const ratio = skullWidthPx() / earPx;
   check('skull bone width at ear level ≈ ear-to-ear distance (0.78–0.95 ×; tragus has ≈1 cm soft tissue)', ratio > 0.78 && ratio < 0.95, `skull ${skullWidthPx().toFixed(0)} px / ears ${earPx.toFixed(0)} px = ${ratio.toFixed(2)}`);
@@ -117,13 +106,10 @@ function faceError(lm) {
   check('face anchors re-project onto eyes/ears/nose/mouth (max < 4 % of ear distance)', feMax < 0.04 * earPx, `max ${feMax.toFixed(1)} px, mean ${(fe.reduce((a, b) => a + b) / fe.length).toFixed(1)} px`);
   const sh = [d2(proj(world('humerus_L')), px(L[11])), d2(proj(world('humerus_R')), px(L[12]))];
   check('shoulders re-project onto the shoulder landmarks (< 10 % of ear distance)', Math.max(...sh) < 0.10 * earPx, `${sh.map((x) => x.toFixed(1)).join(' / ')} px`);
+  check('only what is in the picture is shown (no pelvis, no legs)', view.hidden.includes('pelvis') && view.hidden.includes('femur_L') && !view.hidden.includes('skull') && !view.hidden.includes('thorax'));
   // the cervical chain connects thorax and skull (no gap) and stays plausible
   const ao = world('skull'), c7 = world('C7');
   check('neck connects thorax to skull with a plausible length (8–20 cm)', ao.distanceTo(c7) > 0.08 && ao.distanceTo(c7) < 0.20, `${(ao.distanceTo(c7) * 100).toFixed(1)} cm`);
-  // what the old fit did: hallucinated (off-image) hips/legs included, single ortho scale
-  const old = computeAlignment({ pose: res.pose, dims: res.dims, landmarks2D: res.landmarks2D.normalized, width: W, height: H, fovY: FOV, margin: 100 });
-  console.log(`info  legacy ortho fit incl. off-image joints: scale ${old?.ortho.scale.toFixed(0)} px/m vs perspective head depth ${(-res.head.ao[2]).toFixed(2)} m`);
-  rig.setCloseup(null);
 }
 
 // ---------------- 2. hand close to the camera ----------------
@@ -140,8 +126,9 @@ function faceError(lm) {
   check('hand near the camera with the face in view: framing is not hand-only', res.framing !== 'hand' && res.framing !== 'none', res.framing);
   check('hand placed in the camera frame', !!h?.cameraPoints, h ? `wrist depth ${(-h.cameraPoints[0][2]).toFixed(2)} m` : 'none');
   if (h?.cameraPoints) {
-    placeRig(res, { useHead: false, useHands: true });
+    placeRig(res);
     const L = h.landmarks2D.map(px), C3 = h.cameraPoints.map((p) => new THREE.Vector3(...p));
+    const k = world('indexProx_R').distanceTo(world('indexMid_R')) / C3[5].distanceTo(C3[6]); // the hand may be slid along the ray to the wrist's depth
     const joints = [['indexProx_R', 5], ['indexMid_R', 6], ['indexDist_R', 7], ['middleProx_R', 9], ['middleMid_R', 10], ['middleDist_R', 11],
       ['ringProx_R', 13], ['ringMid_R', 14], ['ringDist_R', 15], ['littleProx_R', 17], ['littleMid_R', 18], ['littleDist_R', 19],
       ['thumbMeta_R', 1], ['thumbProx_R', 2], ['thumbDist_R', 3]];
@@ -155,11 +142,10 @@ function faceError(lm) {
     // bone length vs landmark segment length (3-D)
     const pairs = [['indexProx_R', 'indexMid_R', 5, 6], ['middleMid_R', 'middleDist_R', 10, 11], ['thumbProx_R', 'thumbDist_R', 2, 3]];
     const ratios = pairs.map(([a, b, i, j]) => world(a).distanceTo(world(b)) / C3[i].distanceTo(C3[j]));
-    check('hand bone lengths = landmark segment lengths (±3 %)', ratios.every((r) => Math.abs(r - 1) < 0.03), ratios.map((r) => r.toFixed(3)).join(', '));
+    check('hand bone lengths = landmark segment lengths (±3 %)', ratios.every((r) => Math.abs(r / k - 1) < 0.03), ratios.map((r) => r.toFixed(3)).join(', '));
     const met = world('middleProx_R').distanceTo(world('carpalsProximal_R')) / C3[9].distanceTo(C3[0]);
-    check('metacarpal/carpal block scaled to the wrist→MCP distance (±12 %)', Math.abs(met - 1) < 0.12, met.toFixed(3));
+    check('metacarpal/carpal block scaled to the wrist→MCP distance (±12 %)', Math.abs(met / k - 1) < 0.12, met.toFixed(3));
   }
-  rig.setCloseup(null);
 }
 
 // ---------------- 3. full body unchanged ----------------

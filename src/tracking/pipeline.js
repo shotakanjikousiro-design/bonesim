@@ -11,6 +11,7 @@ import { LandmarkFilter, PoseStabilizer, OneEuroVector, enforceSegmentLengths } 
 import { createCalibrator, createAutoDims } from './calibration.js';
 import { computeAlignment, fitWorldToImage, refineWithImage, estimateFovY } from './alignment.js';
 import { median } from './math3.js';
+import { bodyScalePx } from './roi.js';
 import { classifyFraming, createFramingTracker, fitHead, fitHeadFromFace, jawAngleFromBlendshape, handToCamera, createQuatSmoother, defaultFovY, landmarkOk } from './closeup.js';
 
 export const DEFAULT_PIPELINE_OPTIONS = {
@@ -23,8 +24,12 @@ export const DEFAULT_PIPELINE_OPTIONS = {
   autoDims: true,
   /** One Euro on 3D body landmarks (metres, seconds) */
   landmarkFilter: { minCutoff: 1.5, beta: 14.0, dCutoff: 1.0 },
-  /** One Euro on 2D landmarks (pixels) used for the overlay fit */
-  landmark2DFilter: { minCutoff: 2.0, beta: 0.05, dCutoff: 1.0 },
+  /** One Euro on the 2D landmarks the bones are pinned to. beta is per m/s at body scale, so the lag
+   *  is the same for a near and a far person. Tuned on real footage: half the lag of the previous
+   *  setting while moving (0.5 vs 1.0 cm), same jitter at rest. */
+  landmark2DFilter: { minCutoff: 1.2, beta: 40, dCutoff: 4 },
+  /** One Euro on the 2D hand landmarks (same units) */
+  hand2DFilter: { minCutoff: 1.5, beta: 40, dCutoff: 4 },
   /** One Euro on hand landmarks (hand-local metres) */
   handFilter: { minCutoff: 2.0, beta: 40.0, dCutoff: 1.0 },
   /** PoseStabilizer options {filters:{group:{minCutoff,beta,dCutoff,maxVel}}, minConfidence, holdDecayTau} */
@@ -41,8 +46,8 @@ export const DEFAULT_PIPELINE_OPTIONS = {
   /** 0..1: replace world-landmark X/Y by the back-projected 2D landmarks (keeps MediaPipe depth).
    *  Makes bone directions agree with the video; 0 = use MediaPipe world landmarks as-is. */
   imageRefine: 1,
-  /** max normalised distance (fraction of image diagonal) between a hand wrist and a pose wrist */
-  handMatchMaxDist: 0.12,
+  /** max distance between a hand's wrist and a pose wrist, in hand lengths (wrist → middle knuckle) */
+  handMatchMaxDist: 1.3,
   /** use the face tracker result (frame.face) for the head fit and the mouth opening */
   useFace: true,
 };
@@ -54,7 +59,7 @@ export function createPipeline(options = {}) {
   const autoDims = createAutoDims();
   let dimsSource = 'default';
   let calibrator = null, calibResolve = null, calibReject = null;
-  let lf3, lf2, hf, stab, camT;
+  let lf3, lf2, hf, hf2, stab, camT, bodyPx = 0;
   const handLastSeen = { left: -1e9, right: -1e9 };
   let fovSamples = [];
   /** current FOV and whether it is trustworthy (fixed by the user or >= 15 informative frames) */
@@ -81,6 +86,7 @@ export function createPipeline(options = {}) {
     lf3 = new LandmarkFilter(o.landmarkFilter);
     lf2 = new LandmarkFilter(o.landmark2DFilter);
     hf = { left: new LandmarkFilter(o.handFilter), right: new LandmarkFilter(o.handFilter) };
+    hf2 = { left: new LandmarkFilter(o.hand2DFilter), right: new LandmarkFilter(o.hand2DFilter) }; bodyPx = 0;
     stab = new PoseStabilizer(o.stabilizer);
     camT = new OneEuroVector({ minCutoff: 0.5, beta: 0.5, dCutoff: 1 });
     faceD = new OneEuroVector({ minCutoff: 1.0, beta: 6, dCutoff: 1 });
@@ -100,18 +106,21 @@ export function createPipeline(options = {}) {
   function assignHands(hands, lm2d, width, height) {
     const out = {};
     if (!o.useHands || !hands?.length || !lm2d) return out;
-    const diag = Math.hypot(width, height);
     const cands = [];
     hands.forEach((h, hi) => {
       if (!h?.landmarks?.length || !h.worldLandmarks?.length) return;
       const n = o.inputMirrored ? mirrorHandLandmarks(h.landmarks, 'normalized') : h.landmarks;
       for (const [side, wi] of [['left', 15], ['right', 16]]) {
         const pw = lm2d[wi]; if (!pw) continue;
-        const d = Math.hypot((n[0].x - pw.x) * width, (n[0].y - pw.y) * height) / diag;
-        cands.push({ d, hi, side, n, h });
+        const px = (a, b) => Math.hypot((a.x - b.x) * width, (a.y - b.y) * height);
+        const lab = h.handedness?.[0], says = lab?.categoryName?.toLowerCase();
+        const d = px(n[0], pw) / Math.max(1, px(n[0], n[9]), 1.1 * px(n[5], n[17]));
+        // the left / right label only decides between two wrists that are about equally close
+        const other = says && !o.inputMirrored && says !== side ? 0.35 * (lab.score ?? 1) : 0;
+        cands.push({ d, cost: d + other, hi, side, n, h });
       }
     });
-    cands.sort((a, b) => a.d - b.d);
+    cands.sort((a, b) => a.cost - b.cost);
     const usedH = new Set();
     for (const c of cands) {
       if (usedH.has(c.hi) || out[c.side] || c.d > o.handMatchMaxDist) continue;
@@ -140,12 +149,15 @@ export function createPipeline(options = {}) {
     });
     return out;
   }
-  function filterHands(hb, t) {
+  function filterHands(hb, t, width, height) {
     for (const side of SIDES) {
       const h = hb[side]; if (!h) continue;
-      if (t - handLastSeen[side] > 0.3) hf[side].reset();
+      if (t - handLastSeen[side] > 0.3) { hf[side].reset(); hf2[side].reset(); }
       handLastSeen[side] = t;
       h.points = hf[side].filter(h.points, t);
+      const p = h.landmarks2D.map((l) => [l.x * width, l.y * height]); const len = Math.max(8, Math.hypot(p[0][0] - p[9][0], p[0][1] - p[9][1]), Math.hypot(p[5][0] - p[17][0], p[5][1] - p[17][1]) * 1.1);
+      const q = hf2[side].filter(p, t, null, len / 0.09); // wrist → middle knuckle ≈ 9 cm
+      h.landmarks2D = h.landmarks2D.map((l, i) => ({ ...l, x: q[i][0] / width, y: q[i][1] / height }));
     }
     return hb;
   }
@@ -177,13 +189,13 @@ export function createPipeline(options = {}) {
       const pose = lastPose ? stab.update(null, null, null, t) : null;
       lastPose = pose;
       // no body detected: a hand close to the camera and / or a face can still be shown
-      const hb = filterHands(floatingHands(frame.hands, {}), t);
+      const hb = filterHands(floatingHands(frame.hands, {}), t, width, height);
       const f0 = focal(currentFov().fov, height);
       const handsRes = handsOut(hb, width, height, f0);
       const fh = faceHead(frame.face, width, height, f0, t);
       const raw = fh.head ? 'face' : handsRes.length ? 'hand' : 'none';
       const framing = framingT.update(raw);
-      return { t: frame.t, detected: handsRes.length > 0 || !!fh.head, bodyDetected: false, framing, framingRaw: raw, pose, confidence: fh.head ? 1 : 0, landmarks2D: null, worldLandmarks: null, bodyPoints: null, hands: handsRes, head: fh.head, jaw: fh.jaw, alignment: null, dims, dimsSource, calibrated: !!calibration, camera: { fovY: currentFov().fov, fovEstimated: null } };
+      return { t: frame.t, detected: handsRes.length > 0 || !!fh.head, bodyDetected: false, framing, framingRaw: raw, pose, confidence: fh.head ? 1 : 0, landmarks2D: null, worldLandmarks: null, bodyPoints: null, hands: handsRes, head: fh.head, jaw: fh.jaw, faceLandmarks: fh.head ? frame.face.landmarks : null, alignment: null, dims, dimsSource, calibrated: !!calibration, camera: { fovY: currentFov().fov, fovEstimated: null } };
     }
     const lm2dRaw = o.inputMirrored ? mirrorPoseLandmarks(frame.landmarks, 'normalized') : frame.landmarks;
     let worldRaw = o.inputMirrored ? mirrorPoseLandmarks(frame.worldLandmarks, 'world') : frame.worldLandmarks;
@@ -209,11 +221,12 @@ export function createPipeline(options = {}) {
 
     // 2D (pixels) filter for the overlay fit
     const px = lm2dRaw.map((l) => [l.x * width, l.y * height]);
-    const pxF = lf2.filter(px, t, body.vis);
+    const bp = bodyScalePx(lm2dRaw, width, height) || bodyPx || height / 2; bodyPx = bodyPx ? bodyPx + (bp - bodyPx) * 0.2 : bp;
+    const pxF = lf2.filter(px, t, null, bodyPx);
     const lm2d = lm2dRaw.map((l, i) => ({ ...l, x: pxF[i][0] / width, y: pxF[i][1] / height }));
 
     // hands
-    const handsAll = filterHands(assignHands(frame.hands, lm2dRaw, width, height), t);
+    const handsAll = filterHands(assignHands(frame.hands, lm2dRaw, width, height), t, width, height);
     // only hands tied to a pose wrist drive the arm angles (pronation / wrist / fingers)
     const handsBySide = {}; for (const sd of SIDES) if (handsAll[sd]?.matched) handsBySide[sd] = handsAll[sd];
 
@@ -261,7 +274,7 @@ export function createPipeline(options = {}) {
     }
     // confidence of what is actually in the picture (hips are not expected in a close-up)
     const visOf = (ids) => Math.min(...ids.map((i) => (landmarkOk(lm2dRaw[i], 0, 0.02) ? body.vis[i] : 0)));
-    const confidence = framing === 'full' || framing === 'upper' ? visOf([11, 12, 23, 24])
+    const confidence = framing === 'full' || framing === 'upper' ? visOf([11, 12, 23, 24]) : framing === 'lower' ? visOf([23, 24])
       : framing === 'headShoulders' ? visOf([11, 12]) : framing === 'face' ? (head ? 1 : 0) : framing === 'hand' ? 1 : 0;
     return {
       t: frame.t, detected: true, pose,
@@ -273,7 +286,7 @@ export function createPipeline(options = {}) {
       },
       worldLandmarks: worldRaw, bodyPoints: ptsL,
       hands: handsOut(handsAll, width, height, f),
-      framing, framingRaw, head, jaw: fh.jaw, bodyDetected: true,
+      framing, framingRaw, head, jaw: fh.jaw, faceLandmarks: fh.head ? faceIn.landmarks : null, bodyDetected: true,
       alignment, dims, dimsSource, calibrated: !!calibration,
       camera: { fovY: fov.fov, fovEstimated: o.fovY === 'auto' ? fov.sure : null },
       debug: { rawPose: ang.pose, observability: ang.observability },
@@ -299,7 +312,7 @@ export function createPipeline(options = {}) {
     get dims() { return dims; },
     setOptions(opts) {
       const prev = o; o = mergeOpts(o, opts);
-      if (opts.landmarkFilter || opts.landmark2DFilter || opts.handFilter || opts.stabilizer || opts.inputMirrored !== undefined && opts.inputMirrored !== prev.inputMirrored) resetFilters();
+      if (opts.landmarkFilter || opts.landmark2DFilter || opts.handFilter || opts.hand2DFilter || opts.stabilizer || opts.inputMirrored !== undefined && opts.inputMirrored !== prev.inputMirrored) resetFilters();
     },
     get options() { return o; },
     reset() { resetFilters(); lastPose = null; fovSamples = []; autoDims.reset(); framingT.reset(); if (!calibration) { dims = { ...DEFAULT_DIMS }; dimsSource = 'default'; } },

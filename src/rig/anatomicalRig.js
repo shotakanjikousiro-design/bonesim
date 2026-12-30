@@ -271,6 +271,7 @@ export async function createRig({ scene, glbUrl, rigUrl, gltf, rigData, skin = t
   // bins around the slice centre), in the thorax-group frame; scapula sample points (AC frame).
   const thoraxHull = { slices: [] }; const scapPts = {};
   function updateThoraxHull() {
+    ribCache.clear();
     const th = segs.thorax; const pts = []; const v = new THREE.Vector3();
     for (const m of th.meshes) { const pos = m.geometry.attributes.position; for (let i = 0; i < pos.count; i += 2) pts.push(v.fromBufferAttribute(pos, i).clone().sub(th.center).applyMatrix3(th.S)); }
     let y0 = Infinity, y1 = -Infinity; for (const p of pts) { y0 = Math.min(y0, p.y); y1 = Math.max(y1, p.y); }
@@ -335,6 +336,38 @@ export async function createRig({ scene, glbUrl, rigUrl, gltf, rigData, skin = t
     return { q: make(ir, tilt), ir, tilt };
   }
 
+  /** clavicle (Cq) and scapula (T) rotations relative to rest for the girdle angles g */
+  function girdleRotations(side, g) {
+    const x = SFX[side], r0 = REST[side].shoulder, g0 = C.shoulderGirdleAngles(r0.elevation, r0.plane);
+    const sc = `sternoclavicular_${x}`, ac = `acromioclavicular_${x}`;
+    const Cq = qmul(Rq(sc, 'elevation', g.clavicle.elevation - g0.clavicle.elevation),
+      Rq(sc, 'protraction', g.clavicle.protraction - g0.clavicle.protraction),
+      Rq(sc, 'posteriorRotation', g.clavicle.posteriorRotation - g0.clavicle.posteriorRotation));
+    const T = qmul(Rq(ac, 'upwardRotation', g.scapula.upwardRotation - g0.scapula.upwardRotation),
+      Rq(ac, 'internalRotation', -(g.scapula.externalRotation - g0.scapula.externalRotation)),
+      Rq(ac, 'posteriorTilt', g.scapula.posteriorTilt - g0.scapula.posteriorTilt));
+    return { Cq, T };
+  }
+  // The correction depends only on elevation and plane. The search is far too slow to run on every
+  // camera frame of a phone → camera mode interpolates it on a lazily filled 10° grid.
+  const ribCache = new Map();
+  function ribNode(side, i, j) {
+    const key = `${side}${i},${j}`; let v = ribCache.get(key);
+    if (!v) {
+      const { Cq, T } = girdleRotations(side, C.shoulderGirdleAngles(Math.min(180, i * 10), j * 10));
+      const c = ribCorrection(side, Cq, T); ribCache.set(key, v = c ? [c.ir, c.tilt] : [0, 0]);
+    }
+    return v;
+  }
+  function ribCorrectionCached(side, elevation, plane) {
+    const a = Math.max(0, elevation) / 10, b = plane / 10; const i = Math.floor(a), j = Math.floor(b), u = a - i, w = b - j;
+    const n = [ribNode(side, i, j), ribNode(side, i + 1, j), ribNode(side, i, j + 1), ribNode(side, i + 1, j + 1)];
+    const m = [0, 1].map((k) => (n[0][k] * (1 - u) + n[1][k] * u) * (1 - w) + (n[2][k] * (1 - u) + n[3][k] * u) * w);
+    if (Math.abs(m[0]) + Math.abs(m[1]) < 1e-3) return null;
+    const x = SFX[side];
+    return { q: C.axisAngleQ(ax(`acromioclavicular_${x}`, 'internalRotation'), m[0]).multiply(C.axisAngleQ(ax(`acromioclavicular_${x}`, 'posteriorTilt'), m[1])), ir: m[0], tilt: m[1] };
+  }
+
   // patella geometry (per side, femur-group frame; recomputed by scaleToDims).
   // Patella model (2 DOF in the sagittal plane of the trochlea):
   //  - its ORIENTATION (patellar flexion) is φ = κ·Δknee-flexion, κ = 0.7 (in-vivo patellar
@@ -347,7 +380,8 @@ export async function createRig({ scene, glbUrl, rigUrl, gltf, rigData, skin = t
   // constraint feasible over 0–140° (≈ 35–38 mm).
   const PATELLA_KAPPA = 0.7;
   const patellaGeom = {};
-  function updatePatellaGeom() {
+  /** @param light only move the attachment points; keep the tendon length and the contact table (camera mode) */
+  function updatePatellaGeom(light = false) {
     for (const side of SIDES) {
       const x = SFX[side]; const pf = J[`patellofemoral_${x}`]; if (!pf || !segs[`patella_${x}`]) continue;
       const tib = segs[`tibia_${x}`], pat = segs[`patella_${x}`];
@@ -358,7 +392,8 @@ export async function createRig({ scene, glbUrl, rigUrl, gltf, rigData, skin = t
       const K = tib.basePos.clone(), P = pat.basePos.clone();
       const Lrest = P.clone().add(apexRel).distanceTo(K.clone().add(tubLocal));
       const g = { u, axis: u.toArray(), tubLocal, apexRel, cenRel, a0: apexRel.clone().sub(cenRel), K, P, Lrest, Ltaut: Lrest, push: null };
-      patellaGeom[side] = g;
+      const old = patellaGeom[side]; patellaGeom[side] = g;
+      if (light && old) { g.push = old.push; g.Ltaut = Math.max(Lrest, old.Ltaut + Lrest - old.Lrest); continue; }
       const r0 = REST[side].knee.flexion; let need = Lrest;
       for (let kf = 0; kf <= 140; kf += 5) {
         const tub = tubAt(g, x, kf, r0, true); const phi = PATELLA_KAPPA * (kf - r0);
@@ -457,18 +492,12 @@ export async function createRig({ scene, glbUrl, rigUrl, gltf, rigData, skin = t
       if (coupling && opts.autoHumeralRotation) sh.axialRotation = (sh.axialRotation || 0) + C.autoHumeralExternalRotation(sh.elevation, sh.plane);
       const D = shoulderQ(side, sh).multiply(shoulderQ(side, r0.shoulder).invert()); // HT delta (thorax frame)
       if (coupling) {
-        const g = C.shoulderGirdleAngles(sh.elevation, sh.plane), g0 = C.shoulderGirdleAngles(r0.shoulder.elevation, r0.shoulder.plane);
-        const sc = `sternoclavicular_${x}`, ac = `acromioclavicular_${x}`;
-        const Cq = qmul(Rq(sc, 'elevation', g.clavicle.elevation - g0.clavicle.elevation),
-          Rq(sc, 'protraction', g.clavicle.protraction - g0.clavicle.protraction),
-          Rq(sc, 'posteriorRotation', g.clavicle.posteriorRotation - g0.clavicle.posteriorRotation));
-        let T = qmul(Rq(ac, 'upwardRotation', g.scapula.upwardRotation - g0.scapula.upwardRotation),
-          Rq(ac, 'internalRotation', -(g.scapula.externalRotation - g0.scapula.externalRotation)),
-          Rq(ac, 'posteriorTilt', g.scapula.posteriorTilt - g0.scapula.posteriorTilt));
+        const g = C.shoulderGirdleAngles(sh.elevation, sh.plane);
+        let { Cq, T } = girdleRotations(side, g);
         // keep the scapula on the rib cage: the rigid rotation about the AC joint would sweep the
         // medial border / inferior angle into the thorax; add the smallest extra scapular internal
         // rotation (medial border lifts posteriorly, ≈ "gliding" on the chest wall) that avoids it.
-        const ribFix = ribCorrection(side, Cq, T);
+        const ribFix = opts.fast ? ribCorrectionCached(side, sh.elevation, sh.plane) : ribCorrection(side, Cq, T);
         if (ribFix) T = ribFix.q.multiply(T);
         d.scapulaRibCorrection = ribFix ? ribFix.ir : 0; d.scapulaRibTiltCorrection = ribFix ? ribFix.tilt : 0;
         q[`clavicle_${x}`] = Cq;
@@ -539,7 +568,7 @@ export async function createRig({ scene, glbUrl, rigUrl, gltf, rigData, skin = t
 
   function setPose(pose, opts = {}) {
     const p = completePose(pose);
-    const o = { coupling: opts.coupling ?? state.coupling, autoHumeralRotation: opts.autoHumeralRotation ?? state.autoHumeralRotation, useRoot: opts.useRoot ?? state.useRoot };
+    const o = { coupling: opts.coupling ?? state.coupling, autoHumeralRotation: opts.autoHumeralRotation ?? state.autoHumeralRotation, useRoot: opts.useRoot ?? state.useRoot, fast: opts.fast === true };
     state.coupling = o.coupling; state.autoHumeralRotation = o.autoHumeralRotation; state.useRoot = o.useRoot;
     const { q, t, derived } = solve(p, o);
     for (const seg of order) {
@@ -548,122 +577,7 @@ export async function createRig({ scene, glbUrl, rigUrl, gltf, rigData, skin = t
       seg.group.position.copy(seg.basePos); if (t[seg.id]) seg.group.position.add(t[seg.id]);
     }
     state.pose = p; state.derived = derived;
-    applyCloseup();
     return derived;
-  }
-
-  // ---------------- close-up overrides (camera mode) ----------------
-  // head: {ao:[x,y,z], quaternion:[x,y,z,w]} in ROOT-LOCAL coordinates → the skull is placed on
-  //   the face fit; the cervical chain bends/stretches (×0.6–1.6) to connect it to the thorax
-  //   (a remaining gap is left between C1 and the skull rather than moving the skull off the face).
-  // hands: {left?: 21×[x,y,z], right?: …} root-local MediaPipe hand landmarks → carpals/metacarpals
-  //   by a similarity fit (wrist, MCP2/3/5), each phalanx on its landmark segment (length matched).
-  let neckBaseK = 1, neckStretch = 1;
-  function applyNeckScale() {
-    for (const id of ['C7', 'C6', 'C5', 'C4', 'C3', 'C2', 'C1']) setSegScale(id, diagS(1, neckBaseK * neckStretch, 1));
-    for (const id of ['C6', 'C5', 'C4', 'C3', 'C2', 'C1', 'skull']) { const sg = segs[id]; sg.basePos = restOffset(sg).applyMatrix3(segs[sg.parent].S); sg.group.position.copy(sg.basePos); }
-  }
-  const _m4 = new THREE.Matrix4(), _rootInv = new THREE.Matrix4();
-  const rootLocal = (obj, target = new THREE.Matrix4()) => { obj.updateWorldMatrix(true, false); return target.multiplyMatrices(_rootInv, obj.matrixWorld); };
-  function setRootLocalMatrix(seg, M) { // M: desired root-local matrix of the group
-    const P = rootLocal(seg.group.parent);
-    seg.group.matrixAutoUpdate = false;
-    seg.group.matrix.copy(P.invert().multiply(M));
-    seg.group.matrixWorldNeedsUpdate = true; seg.group.updateMatrixWorld(true);
-  }
-  function applyCloseup() {
-    const cu = state.closeup; if (!cu) { if (neckStretch !== 1) { neckStretch = 1; applyNeckScale(); } return; }
-    root.updateMatrixWorld(true); _rootInv.copy(root.matrixWorld).invert();
-    // ---- head ----
-    if (cu.head) {
-      const target = new THREE.Vector3(...cu.head.ao);
-      const c7 = segs.C7, sk = segs.skull, neckIds = ['C7', 'C6', 'C5', 'C4', 'C3', 'C2', 'C1'];
-      const p0 = new THREE.Vector3().setFromMatrixPosition(rootLocal(c7.group));
-      for (let it = 0; it < 4; it++) {
-        const pc = new THREE.Vector3().setFromMatrixPosition(rootLocal(sk.group));
-        const vc = pc.clone().sub(p0), vt = target.clone().sub(p0);
-        if (vc.length() < 1e-6 || vt.length() < 1e-6) break;
-        const kNew = Math.min(1.6, Math.max(0.6, neckStretch * vt.length() / vc.length()));
-        if (Math.abs(kNew - neckStretch) > 1e-4) { neckStretch = kNew; applyNeckScale(); root.updateMatrixWorld(true); continue; }
-        const swing = new THREE.Quaternion().setFromUnitVectors(vc.normalize(), vt.normalize());
-        if (swing.w > 0.99999) break;
-        const part = new THREE.Quaternion().slerp(swing, 1 / neckIds.length); // identity → swing, equal share per level
-        for (const id of neckIds) {
-          const g = segs[id].group; const parentRot = new THREE.Quaternion();
-          g.parent.updateWorldMatrix(true, false); rootLocal(g.parent, _m4).decompose(new THREE.Vector3(), parentRot, new THREE.Vector3());
-          g.quaternion.premultiply(parentRot.clone().invert().multiply(part).multiply(parentRot));
-          g.updateMatrixWorld(true);
-        }
-      }
-      const parentM = rootLocal(sk.group.parent, new THREE.Matrix4()); const parentRot = new THREE.Quaternion(), parentPos = new THREE.Vector3(), parentScl = new THREE.Vector3();
-      parentM.decompose(parentPos, parentRot, parentScl);
-      if (cu.head.quaternion) sk.group.quaternion.copy(parentRot.clone().invert().multiply(new THREE.Quaternion(...cu.head.quaternion)));
-      // whatever the neck could not bridge (stretch limits): the skull still sits on the face
-      sk.group.position.copy(target.clone().applyMatrix4(parentM.clone().invert()));
-      sk.group.updateMatrixWorld(true);
-    } else if (neckStretch !== 1) { neckStretch = 1; applyNeckScale(); }
-    // ---- hands ----
-    for (const side of SIDES) {
-      const L = cu.hands?.[side]; if (!L || L.length < 21) continue;
-      const x = SFX[side]; const V = (i) => new THREE.Vector3(...L[i]);
-      const jc = (id) => V3(J[`${id}_${x}`].center);
-      const restPts = [jc('radiocarpal'), jc('mcp2'), jc('mcp3'), jc('mcp5')], tgtPts = [V(0), V(5), V(9), V(17)];
-      const sim = similarity(restPts, tgtPts); if (!sim) continue;
-      const A0 = new THREE.Matrix3().setFromMatrix4(new THREE.Matrix4().makeRotationFromQuaternion(sim.q)).multiplyScalar(sim.s);
-      const place = (segId, A, b) => { // world-rest v ↦ A v + b ; group frame = S(v − c)
-        const seg = segs[segId]; if (!seg) return;
-        const AS = A.clone().multiply(seg.S.clone().invert()); const tr = seg.center.clone().applyMatrix3(A).add(b);
-        const e = AS.elements; // column-major
-        const M = new THREE.Matrix4().set(e[0], e[3], e[6], tr.x, e[1], e[4], e[7], tr.y, e[2], e[5], e[8], tr.z, 0, 0, 0, 1);
-        setRootLocalMatrix(seg, M);
-      };
-      const b0 = sim.t;
-      // forearm: follows the hand only when the arm itself is not tracked (cu.handForearm[side] === false keeps the body pose)
-      const fore = cu.handForearm?.[side] !== false;
-      for (const id of [...(fore ? [`ulna_${x}`, `radius_${x}`] : []), `carpalsProximal_${x}`, `hand_${x}`]) place(id, A0, b0);
-      const tip = (n) => V3(R.landmarks[`${n}Tip_${x}`]);
-      const bones = [
-        ['thumbMeta', jc('cmc1'), jc('mcp1'), 1, 2], ['thumbProx', jc('mcp1'), jc('ip1'), 2, 3], ['thumbDist', jc('ip1'), tip('thumb'), 3, 4],
-      ];
-      for (const [fname, n, i0] of [['index', 2, 5], ['middle', 3, 9], ['ring', 4, 13], ['little', 5, 17]]) {
-        bones.push([`${fname}Prox`, jc(`mcp${n}`), jc(`pip${n}`), i0, i0 + 1], [`${fname}Mid`, jc(`pip${n}`), jc(`dip${n}`), i0 + 1, i0 + 2], [`${fname}Dist`, jc(`dip${n}`), tip(fname), i0 + 2, i0 + 3]);
-      }
-      for (const [name, c, e, ia, ib] of bones) {
-        const dr = e.clone().sub(c).applyQuaternion(sim.q); const dt = V(ib).sub(V(ia));
-        if (dr.length() < 1e-6 || dt.length() < 1e-6) continue;
-        const k = dt.length() / e.distanceTo(c);
-        const sw = new THREE.Quaternion().setFromUnitVectors(dr.normalize(), dt.clone().normalize()).multiply(sim.q);
-        const A = new THREE.Matrix3().setFromMatrix4(new THREE.Matrix4().makeRotationFromQuaternion(sw)).multiplyScalar(k);
-        const b = V(ia).sub(c.clone().applyMatrix3(A));
-        place(`${name}_${x}`, A, b);
-      }
-    }
-  }
-  /** least-squares similarity (Umeyama): target ≈ s·R·rest + t */
-  function similarity(P, Qp) {
-    const n = P.length; const cp = new THREE.Vector3(), cq = new THREE.Vector3();
-    P.forEach((p) => cp.add(p)); Qp.forEach((q) => cq.add(q)); cp.multiplyScalar(1 / n); cq.multiplyScalar(1 / n);
-    const H = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; let vp = 0;
-    for (let i = 0; i < n; i++) {
-      const a = P[i].clone().sub(cp), b = Qp[i].clone().sub(cq); vp += a.lengthSq();
-      const A = [a.x, a.y, a.z], B = [b.x, b.y, b.z]; for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) H[r][c] += B[r] * A[c];
-    }
-    // rotation from H via Horn's quaternion method (4×4 symmetric, power iteration)
-    const [[Sxx, Sxy, Sxz], [Syx, Syy, Syz], [Szx, Szy, Szz]] = [[H[0][0], H[1][0], H[2][0]], [H[0][1], H[1][1], H[2][1]], [H[0][2], H[1][2], H[2][2]]];
-    const N = [[Sxx + Syy + Szz, Syz - Szy, Szx - Sxz, Sxy - Syx], [Syz - Szy, Sxx - Syy - Szz, Sxy + Syx, Szx + Sxz],
-      [Szx - Sxz, Sxy + Syx, -Sxx + Syy - Szz, Syz + Szy], [Sxy - Syx, Szx + Sxz, Syz + Szy, -Sxx - Syy + Szz]];
-    const shift = Math.abs(N[0][0]) + Math.abs(N[1][1]) + Math.abs(N[2][2]) + Math.abs(N[3][3]) + 1e-9;
-    let v = [1, 0, 0, 0];
-    for (let it = 0; it < 200; it++) {
-      const w = [0, 1, 2, 3].map((r) => N[r].reduce((acc, nv, c) => acc + nv * v[c], 0) + shift * v[r]);
-      const l = Math.hypot(...w); if (!(l > 0)) return null; v = w.map((x) => x / l);
-    }
-    const q = new THREE.Quaternion(v[1], v[2], v[3], v[0]).normalize();
-    let num = 0;
-    for (let i = 0; i < n; i++) num += Qp[i].clone().sub(cq).dot(P[i].clone().sub(cp).applyQuaternion(q));
-    const sc = num / vp; if (!(sc > 0)) return null;
-    const t = cq.clone().sub(cp.clone().applyQuaternion(q).multiplyScalar(sc));
-    return { s: sc, q, t };
   }
 
   // ---------------- jaw (temporomandibular joint) ----------------
@@ -769,7 +683,12 @@ export async function createRig({ scene, glbUrl, rigUrl, gltf, rigData, skin = t
   };
   const diagS = (x, y, z) => new THREE.Matrix3().set(x, 0, 0, 0, y, 0, 0, 0, z);
   const lim = (k) => Math.min(1.45, Math.max(0.7, Number.isFinite(k) ? k : 1));
-  function scaleToDims(dims) {
+  /**
+   * Stretch the skeleton to the person's segment lengths.
+   * @param light camera mode: skip the slow recomputation of the patellar contact table and the
+   *   rib-cage outline (≈ 90 ms on a PC — a visible freeze when repeated while the dims are learned)
+   */
+  function scaleToDims(dims, { light = false } = {}) {
     const k = (key) => lim((dims?.[key] ?? restDims[key]) / restDims[key]);
     for (const seg of order) setSegScale(seg.id, new THREE.Matrix3());
     const yT = k('thoraxHeight');
@@ -782,7 +701,6 @@ export async function createRig({ scene, glbUrl, rigUrl, gltf, rigData, skin = t
     // face — and the cervical spine follows the overall body scale (bounded).
     const body = ['upperArm', 'forearm', 'thigh', 'shank', 'shoulderHalfWidth'].map(k).sort((a, b) => a - b)[2];
     const kn = Math.min(1.15, Math.max(0.85, body)), kh = 1;
-    neckBaseK = kn; neckStretch = 1;
     for (const id of ['C7', 'C6', 'C5', 'C4', 'C3', 'C2', 'C1']) setSegScale(id, diagS(1, kn, 1));
     setSegScale('skull', diagS(kh, kh, kh));
     for (const side of SIDES) {
@@ -810,8 +728,8 @@ export async function createRig({ scene, glbUrl, rigUrl, gltf, rigData, skin = t
     // child pivots follow the parent's scaled geometry → joints stay connected
     for (const seg of order) if (seg.parent) { seg.basePos = restOffset(seg).applyMatrix3(segs[seg.parent].S); seg.group.position.copy(seg.basePos); }
     for (const a of axisObjs) a.holder.position.copy(a.seg.basePos);
-    updatePatellaGeom(); updateThoraxHull();
-    setPose(state.pose);
+    updatePatellaGeom(light); if (!light) updateThoraxHull();
+    setPose(state.pose, { fast: light });
     root.updateMatrixWorld(true);
   }
   updatePatellaGeom(); updateThoraxHull();
@@ -837,11 +755,8 @@ export async function createRig({ scene, glbUrl, rigUrl, gltf, rigData, skin = t
     setAutoHumeralRotation: (b) => { state.autoHumeralRotation = !!b; setPose(state.pose); },
     setUseRoot: (b) => { state.useRoot = !!b; setPose(state.pose); },
     highlight, nodeInfo, setStyle, setConfidence, setHiddenSegments,
-    /** close-up overrides {head?, hands?} in root-local coordinates (null = off); applied on every setPose */
     setJaw, getJaw: () => jawDeg, JAW_MAX,
-    setCloseup: (cu, { apply = true } = {}) => { state.closeup = cu || null; if (apply) setPose(state.pose); },
-    /** root-local position of a segment's pivot (joint centre) */
-    rootLocalPosition: (segId, target = new THREE.Vector3()) => { root.updateMatrixWorld(true); _rootInv.copy(root.matrixWorld).invert(); return target.setFromMatrixPosition(rootLocal(segs[segId].group)); }, getStyle: () => style, setSkin, showAxes, showLandmarks, scaleToDims,
+    getStyle: () => style, setSkin, showAxes, showLandmarks, scaleToDims,
     landmarkWorld, jointWorld, segmentWorldQuaternion, pickables, solve,
     restPose: REST,
     elbowInfo: (side) => ({ ...elbowModel[side] }),

@@ -1,4 +1,4 @@
-// BoneSim アプリ本体：描画・モード切替・表示オプション・骨のタップ選択
+// BoneSim アプリ本体：描画・画面の切替（カメラ／模型）・表示オプション・骨のタップ選択
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { createRig } from '../rig/anatomicalRig.js';
@@ -11,9 +11,8 @@ const viewport = $('viewport'), canvas = $('gl');
 
 // ---------------- renderer / scene ----------------
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.setClearColor(0x000000, 0);
-const scene = new THREE.Scene();
+const scene = new THREE.Scene(); let cam = null, mode = 'cam';
 scene.add(new THREE.HemisphereLight(0xdfe9ff, 0x2a2016, 1.3));
 const sun = new THREE.DirectionalLight(0xffffff, 1.6); sun.position.set(1.5, 3, 2.5); scene.add(sun);
 const rim = new THREE.DirectionalLight(0x9fc4ff, 0.8); rim.position.set(-2, 1.5, -2.5); scene.add(rim);
@@ -47,15 +46,22 @@ function stepTween(dt) {
 
 function resize() {
   const w = viewport.clientWidth, h = viewport.clientHeight; if (!w || !h) return;
+  // camera screen: at most ≈ 1.1 megapixels for the bones, the GPU is needed for recognition
+  const dpr = window.devicePixelRatio || 1; renderer.setPixelRatio(mode === 'cam' ? Math.min(dpr, 2, Math.max(1, Math.sqrt(1.1e6 / (w * h)))) : Math.min(dpr, 2));
   renderer.setSize(w, h, false);
-  camera.aspect = w / h; camera.updateProjectionMatrix();
+  camera.aspect = w / h; camera.updateProjectionMatrix(); cam?.invalidate();
 }
 new ResizeObserver(resize).observe(viewport);
 resize();
 
 // ---------------- UI helpers ----------------
 const teach = $('teach');
+const sheet = $('sheet');
+$('openSheet').addEventListener('click', () => sheet.showModal());
+$('closeSheet').addEventListener('click', () => sheet.close());
+for (const d of [sheet, $('review')]) d.addEventListener('click', (e) => { if (e.target === d) d.close(); }); // tap beside it
 const ui = {
+  closeSheet() { if (sheet.open) sheet.close(); },
   setTeach(html) { if (html) { teach.innerHTML = html; teach.hidden = false; } else teach.hidden = true; },
   setView, $,
 };
@@ -77,8 +83,11 @@ function applyStyle() {
   if (styleKey === 'skin') { rig.setStyle('bone'); rig.setSkin(0.6); }
   else { rig.setStyle(styleKey); rig.setSkin(0); }
   document.querySelectorAll('#styleSeg button').forEach((b) => b.classList.toggle('active', b.dataset.style === styleKey));
+  $('styleName').textContent = styleKey === 'bone' ? '骨' : 'X線風';
+  cam?.invalidate();
 }
 document.querySelectorAll('#styleSeg button').forEach((b) => b.addEventListener('click', () => { styleKey = b.dataset.style; applyStyle(); }));
+$('styleToggle').addEventListener('click', () => { styleKey = styleKey === 'bone' ? 'xray' : 'bone'; applyStyle(); });
 applyStyle();
 // film-like inversion: render on an opaque black background, then CSS-invert the canvas
 $('invert').addEventListener('change', (e) => { viewport.classList.toggle('invert', e.target.checked); renderer.setClearColor(0x05080c, e.target.checked ? 1 : 0); });
@@ -93,8 +102,8 @@ for (const [id, v] of Object.entries(VIEWS)) {
 
 // panel collapse (mobile)
 $('panelToggle').addEventListener('click', () => {
-  const p = $('panel'); p.classList.toggle('collapsed');
-  $('panelToggle').textContent = p.classList.contains('collapsed') ? '▴ 操作パネルを開く' : '▾ 操作パネル';
+  const open = $('panel').classList.toggle('collapsed') === false;
+  $('panelToggle').textContent = open ? '操作を隠す' : '操作を出す'; $('panelToggle').setAttribute('aria-expanded', open);
 });
 
 // ---------------- picking ----------------
@@ -108,11 +117,11 @@ canvas.addEventListener('pointerup', (e) => {
   const r = pc.rect;
   ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
   raycaster.setFromCamera(ndc, pc.camera);
-  const hit = raycaster.intersectObjects(rig.pickables(), false)[0];
+  const hit = raycaster.intersectObjects(rig.pickables().filter((m) => m.visible), false)[0];
   showPick(hit ? hit.object.userData.nodeName : null);
 });
 function showPick(nodeName) {
-  const info = rig.highlight(nodeName); const box = $('pickInfo');
+  const info = rig.highlight(nodeName); const box = $('pickInfo'); cam?.invalidate();
   if (!info) { box.hidden = true; return; }
   box.innerHTML = `<button class="close" aria-label="閉じる">×</button><b>${info.nameJa || info.nodeName}</b><br>
     <span class="hint">${info.nameEn || ''}</span><br>この骨を動かす関節：${jointNameJa(info.joint)}`;
@@ -122,20 +131,17 @@ function showPick(nodeName) {
 
 // ---------------- modes ----------------
 const sim = createSimulator({ rig, ui });
-const cam = createCameraMode({ renderer, scene, rig, viewport, video: $('video'), simCamera: camera, controls, ui, pelvisCenter });
-let mode = 'sim';
+cam = createCameraMode({ renderer, scene, rig, viewport, video: $('video'), simCamera: camera, ui });
+let entered = false;
 function setMode(m) {
-  if (m === mode) return;
-  mode = m; showPick(null);
-  $('tabSim').classList.toggle('active', m === 'sim'); $('tabCam').classList.toggle('active', m === 'cam');
-  $('tabSim').setAttribute('aria-selected', m === 'sim'); $('tabCam').setAttribute('aria-selected', m === 'cam');
-  $('simPanel').hidden = m !== 'sim'; $('camPanel').hidden = m !== 'cam';
-  floor.visible = m === 'sim';
-  if (m === 'cam') { sim.exit(); cam.enter(); } else { cam.exit(); sim.enter(); resize(); }
+  if (m === mode && entered) return;
+  const prev = entered; entered = true; mode = m; showPick(null); ui.closeSheet(); document.body.dataset.mode = m; floor.visible = m === 'sim';
+  if (m === 'cam') { if (prev) sim.exit(); if (styleKey === 'skin') { styleKey = 'xray'; applyStyle(); } $('invert').checked = false; $('invert').dispatchEvent(new Event('change')); resize(); cam.enter(); }
+  else { cam.exit(); sim.enter(); resize(); setView('front', true); }
 }
-$('tabSim').addEventListener('click', () => setMode('sim'));
-$('tabCam').addEventListener('click', () => setMode('cam'));
-sim.enter();
+$('toSim').addEventListener('click', () => setMode('sim'));
+$('toCam').addEventListener('click', () => setMode('cam'));
+setMode('cam');
 
 // ---------------- loop ----------------
 let last = performance.now();
@@ -156,4 +162,4 @@ function frame(now) {
 requestAnimationFrame(frame);
 
 // test / debugging hook (used by the headless smoke test)
-window.bonesim = { rig, sim, cam, setView, setMode, setStyle: (s) => { styleKey = s; applyStyle(); }, camera, controls, showPick };
+window.bonesim = { THREE, rig, sim, cam, setView, setMode, setStyle: (s) => { styleKey = s; applyStyle(); }, camera, controls, showPick };

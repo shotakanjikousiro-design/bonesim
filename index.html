@@ -3,107 +3,104 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0a0e14">
-<title>BoneSim 骨透かしシミュレーター</title>
+<meta name="theme-color" content="#050b10">
+<title>BoneSim 骨透かしカメラ</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="./src/app/style.css">
 <script type="importmap">
 { "imports": { "three": "./vendor/three/three.module.js", "three/addons/": "./vendor/three/addons/" } }
 </script>
 </head>
-<body>
-<header id="topbar">
-  <div class="brand">BoneSim <span>骨透かしシミュレーター</span></div>
-  <nav class="tabs" role="tablist">
-    <button id="tabSim" class="tab active" role="tab" aria-selected="true">シミュレーター</button>
-    <button id="tabCam" class="tab" role="tab" aria-selected="false">カメラ</button>
-  </nav>
-</header>
-
+<body data-mode="cam" data-state="idle">
 <main id="app">
-  <section id="viewport">
+  <section id="viewport" aria-label="カメラ画面">
     <video id="video" playsinline muted></video>
     <canvas id="camFrame" width="640" height="480"></canvas>
     <canvas id="demo2d" width="640" height="480"></canvas>
+    <canvas id="shade" width="320" height="240"></canvas>
     <canvas id="gl"></canvas>
+
+    <!-- light field: frames what is recognised, with the lead side markers of a radiograph -->
+    <div id="field" hidden>
+      <i class="tl"></i><i class="tr"></i><i class="bl"></i><i class="br"></i>
+      <b id="markL" class="mark"></b><b id="markR" class="mark"></b>
+      <span id="camStatus"></span>
+    </div>
+
     <div id="loading">骨格モデルを読み込み中…</div>
     <div id="pickInfo" hidden></div>
     <div id="teach" hidden></div>
-    <div id="camHud" hidden>
-      <span id="camFps">-- fps</span><span id="camStatus"></span>
-    </div>
     <div id="countdown" hidden></div>
+
+    <!-- camera screen -->
+    <div id="camUI">
+      <div class="topbar">
+        <button id="toSim" class="plain">模型で学ぶ</button>
+        <button id="openSheet" class="plain" aria-haspopup="dialog">設定</button>
+      </div>
+
+      <div id="intro">
+        <h1>骨透かしカメラ</h1>
+        <p>カメラに映った人の動きに合わせて、骨の模型を重ねて表示します。</p>
+        <button id="introStart" class="lamp">カメラを開始</button>
+        <div class="alt">
+          <button id="introFile" class="plain">動画で試す</button>
+          <button id="introDemo" class="plain">デモを見る</button>
+        </div>
+        <p class="small">映像はこの端末の中だけで処理し、外部には送りません。</p>
+      </div>
+
+      <div id="busy" hidden><span class="spin"></span><span id="busyText"></span></div>
+
+      <div id="controls">
+        <p id="coach" role="status" hidden></p>
+        <label id="fader">
+          <span>映像</span>
+          <input id="mix" type="range" min="0" max="100" value="70" aria-label="透かし具合">
+          <span>骨</span>
+        </label>
+        <div id="parts" role="radiogroup" aria-label="映す部位">
+          <button data-part="auto" role="radio" aria-checked="true">自動</button>
+          <button data-part="body" role="radio" aria-checked="false">全身</button>
+          <button data-part="hand" role="radio" aria-checked="false">手</button>
+          <button data-part="face" role="radio" aria-checked="false">顔</button>
+        </div>
+        <div class="shutter-row">
+          <button id="styleToggle" class="round" aria-label="骨の見え方を切り替える"><span id="styleName">X線風</span></button>
+          <button id="shutter" aria-label="撮影"><span></span></button>
+          <button id="camFlip" class="round" aria-label="前面カメラと背面カメラを切り替える">
+            <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 9a8 8 0 0 1 14-3l2 2M20 15a8 8 0 0 1-14 3l-2-2M20 4v4h-4M4 20v-4h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
   </section>
 
+  <!-- simulator panel -->
   <aside id="panel">
-    <button id="panelToggle" aria-label="パネルの開閉">▾ 操作パネル</button>
+    <div class="panel-head">
+      <button id="toCam" class="solid">カメラに戻る</button>
+      <button id="panelToggle" aria-expanded="true">操作を隠す</button>
+    </div>
     <div id="panelBody">
-      <!-- simulator -->
-      <div id="simPanel">
-        <details open>
-          <summary>プリセット動作</summary>
-          <div id="presetButtons" class="btn-grid"></div>
-          <div class="row">
-            <button id="playPause" class="primary">⏸ 一時停止</button>
-            <label class="inline">速さ <input id="speed" type="range" min="0.25" max="2" step="0.05" value="1"><output id="speedOut">1.0×</output></label>
-          </div>
-          <label class="switch big"><input id="coupling" type="checkbox" checked><span>連動運動 ON</span></label>
-          <p class="hint">OFFにすると、骨を1つずつ単純に回すモデルと比べられます。</p>
-        </details>
-        <details open>
-          <summary>関節を動かす</summary>
-          <div class="row">
-            <button id="resetAnat">解剖学的正位</button>
-            <button id="resetNeutral">中間位</button>
-          </div>
-          <div id="sliders"></div>
-        </details>
-      </div>
-
-      <!-- camera -->
-      <div id="camPanel" hidden>
-        <details open>
-          <summary>カメラ</summary>
-          <label class="inline">入力
-            <select id="camSource"><option value="camera">Webカメラ</option><option value="file">動画ファイル（スマホで撮影した動画など）</option><option value="demo">デモ（合成データ・カメラ不要）</option></select>
-            <input type="file" id="camFile" accept="video/*" hidden>
-          </label>
-          <div class="row">
-            <button id="camStart" class="primary">▶ 開始</button>
-            <button id="camStop">■ 停止</button>
-          </div>
-          <div class="row">
-            <button id="camCalib">キャリブレーション</button>
-            <button id="camFlip">前面 / 背面 切替</button>
-          </div>
-          <label class="switch"><input id="camMirror" type="checkbox" checked><span>鏡像表示（ミラー）</span></label>
-          <label class="switch"><input id="camSide3D" type="checkbox"><span>3Dビューを並べて表示</span></label>
-          <label class="switch"><input id="camDim" type="checkbox" checked><span>映像を暗くする</span></label>
-          <label class="switch"><input id="camHands" type="checkbox" checked><span>手の追跡（指・回内外）※重い場合はOFF</span></label>
-          <label class="switch"><input id="camFace" type="checkbox" checked><span>顔の追跡（頭の向き・口の開閉）※重い場合はOFF</span></label>
-          <label class="switch"><input id="camFade" type="checkbox" checked><span>推定の信頼度が低い骨を薄く表示</span></label>
-          <label class="inline">モデル
-            <select id="camModel"><option value="lite">軽量（スマホ向け）</option><option value="full">標準</option></select>
-          </label>
-          <p id="camCalibInfo" class="hint">キャリブレーション未実施（標準体格を使用）</p>
-          <p class="hint">キャリブレーション：カメラに正対し、腕を体から少し離して2〜3秒静止してください。骨の長さをあなたの体格に合わせます。</p>
-          <p class="hint">カメラはHTTPSまたはlocalhostでのみ使えます。映像・骨格データは端末内で処理され、外部に送信されません（MediaPipe ライブラリ内蔵の利用統計送信も本アプリで止めています）。</p>
-          <details>
-            <summary>推定の限界（必読）</summary>
-            <ul class="hint">
-              <li>前腕の回内・回外と手関節は、手がはっきり映っているとき（手の追跡ON）のみ比較的正確です。</li>
-              <li>肘を伸ばしていると、肩の回旋と前腕の回内外は映像から区別できません（どちらとも解釈できる）。</li>
-              <li>体幹の屈曲・肩甲骨・鎖骨・膝蓋骨・スクリューホームは直接は見えず、モデルによる推定です。</li>
-              <li>真横（側面）から撮った場合や、カメラに向けて伸ばした腕・脚は奥行きの誤差が大きく、精度が落ちます。</li>
-              <li>顔や手のアップ（【顔・肩】【顔】【手】）にも対応します。頭蓋は顔の追跡（目・鼻・額・頬骨など約40点）に合わせ、口の開閉は下顎骨の回転＋顆頭の前方滑走として再現します（平均的な成人の顔の大きさを仮定）。手の骨は手の特徴点に1本ずつ合わせ、顔と同時に映っていても両方表示します。映っていない部分の骨は表示しません。</li>
-              <li>手がカメラに近すぎてぼやけている・画面からはみ出している・顔の大部分を隠している場合は、手や顔を検出できないことがあります（指先から手首まで画面に入る距離が目安）。</li>
-              <li>骨は標準的な骨格モデル（BodyParts3D）を体格に合わせて伸縮したもので、あなた自身の骨ではありません。実際の人物での精度は未検証です。</li>
-            </ul>
-          </details>
-        </details>
-      </div>
-
-      <!-- display (both) -->
+      <details open>
+        <summary>プリセット動作</summary>
+        <div id="presetButtons" class="btn-grid"></div>
+        <div class="row">
+          <button id="playPause">⏸ 一時停止</button>
+          <label class="inline">速さ <input id="speed" type="range" min="0.25" max="2" step="0.05" value="1"><output id="speedOut">1.0×</output></label>
+        </div>
+        <label class="switch"><input id="coupling" type="checkbox" checked><span>連動運動 ON</span></label>
+        <p class="hint">OFFにすると、骨を1つずつ単純に回すモデルと比べられます。</p>
+      </details>
+      <details open>
+        <summary>関節を動かす</summary>
+        <div class="row">
+          <button id="resetAnat">解剖学的正位</button>
+          <button id="resetNeutral">中間位</button>
+        </div>
+        <div id="sliders"></div>
+      </details>
       <details open>
         <summary>表示</summary>
         <div class="seg" id="styleSeg">
@@ -116,16 +113,68 @@
         <label class="switch"><input id="showLandmarks" type="checkbox"><span>骨指標（ランドマーク）を表示</span></label>
         <label class="switch"><input id="autoER" type="checkbox"><span>肩の高挙上で上腕骨を自動外旋</span></label>
         <div id="viewButtons" class="btn-grid small"></div>
-        <p class="hint">骨をタップ／クリックすると名前と、その骨を動かす関節を表示します。</p>
+        <p class="hint">骨をタップすると、名前とその骨を動かす関節を表示します。</p>
       </details>
     </div>
   </aside>
 </main>
 
-<footer id="footer">
-  <span class="disclaimer">教育用の推定モデルです。実際の骨や画像ではなく、診断・撮影の判断には使用できません。</span>
-  <span class="credit">骨モデル: BodyParts3D © DBCLS, CC BY-SA 2.1 JP（改変あり）</span>
-</footer>
+<!-- camera settings -->
+<dialog id="sheet" aria-labelledby="sheetTitle">
+  <div class="sheet-head"><h2 id="sheetTitle">設定</h2><button id="closeSheet" class="solid">閉じる</button></div>
+  <div class="sheet-body">
+    <section>
+      <h3>入力</h3>
+      <label class="field">映すもの
+        <select id="camSource"><option value="camera">カメラ</option><option value="file">動画ファイル</option><option value="demo">デモ（カメラ不要）</option></select>
+      </label>
+      <input type="file" id="camFile" accept="video/*" hidden>
+      <div class="row"><button id="camStart">開始</button><button id="camStop">停止</button></div>
+      <label class="switch"><input id="camMirror" type="checkbox" checked><span>鏡のように左右を反転して表示</span></label>
+      <label class="switch"><input id="camSide3D" type="checkbox"><span>回して見られる3D模型を並べる</span></label>
+    </section>
+    <section>
+      <h3>認識</h3>
+      <label class="field">認識モデル
+        <select id="camModel"><option value="auto">自動（おすすめ）</option><option value="lite">軽量（動作が重いとき）</option><option value="full">標準</option><option value="heavy">高精度（初回に約30MB取得・PC向け）</option></select>
+      </label>
+      <label class="switch"><input id="camHands" type="checkbox" checked><span>手と指を追跡する</span></label>
+      <label class="switch"><input id="camFace" type="checkbox" checked><span>顔の向きと口の開閉を追跡する</span></label>
+      <label class="switch"><input id="camFade" type="checkbox" checked><span>推定に自信がない骨を薄く表示</span></label>
+      <p id="camFps" class="hint"></p>
+    </section>
+    <section>
+      <h3>体格を合わせる</h3>
+      <p class="hint">ふだんは映っている間に自動で合います。より正確に合わせたいときは、全身を映して正面を向き、腕を少し離して立ってからボタンを押してください。</p>
+      <div class="row"><button id="camCalib">3秒後に測る</button></div>
+      <p id="camCalibInfo" class="hint"></p>
+    </section>
+    <section>
+      <h3>うまく重ならないとき</h3>
+      <ul class="hint">
+        <li>手は、指先から手首まで画面に入る距離で映してください。</li>
+        <li>膝だけ、足首だけのように体のごく一部しか映っていないと、姿勢を正しく認識できません。骨盤から足まで、または肩から上が入るように映してください。</li>
+        <li>真横からの撮影や、カメラに向けて伸ばした腕や脚は、奥行きの誤差が大きくなります。</li>
+        <li>前腕の回内・回外は、手がはっきり映っているときに合いやすくなります。</li>
+        <li>肩甲骨・鎖骨・膝蓋骨・背骨の細かい動きは映像からは見えないため、模型が推定しています。</li>
+        <li>骨は標準的な骨格を体格に合わせて伸び縮みさせたもので、映っている人自身の骨ではありません。</li>
+      </ul>
+    </section>
+    <p class="credit">教育用の推定モデルです。診断や撮影の判断には使用できません。<br>骨モデル：BodyParts3D © DBCLS, CC BY-SA 2.1 JP（改変あり）</p>
+  </div>
+</dialog>
+
+<!-- captured still -->
+<dialog id="review" aria-label="撮影した画像">
+  <img id="reviewImg" alt="骨を重ねた撮影画像">
+  <div class="row">
+    <button id="reviewClose">カメラに戻る</button>
+    <button id="reviewShare" hidden>共有</button>
+    <a id="reviewSave" class="button solid" download="bonesim.png">保存</a>
+  </div>
+</dialog>
+
+<footer id="footer">教育用の推定モデルです。診断や撮影の判断には使用できません。<span class="credit">骨モデル：BodyParts3D © DBCLS, CC BY-SA 2.1 JP（改変あり）</span></footer>
 
 <script type="module" src="./src/app/main.js"></script>
 </body>

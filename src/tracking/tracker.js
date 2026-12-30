@@ -14,6 +14,7 @@
 import './noTelemetry.js'; // must come first: blocks MediaPipe's usage-statistics upload
 import { FilesetResolver, PoseLandmarker, HandLandmarker, FaceLandmarker } from '../../vendor/mediapipe/vision_bundle.mjs';
 import { createPipeline } from './pipeline.js';
+import { handRois, layoutHandTiles, unmapLandmarks, faceRoi, dedupeHands, shiftLandmarks } from './roi.js';
 import { loadBinary, isOwnFile } from '../shared/binAsset.js';
 
 const VENDOR = new URL('../../vendor/mediapipe/', import.meta.url);
@@ -28,16 +29,16 @@ export const MODEL_SOURCES = {
 export const WASM_SOURCES = [new URL('wasm', VENDOR).href.replace(/\/$/, ''), 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.2/wasm'];
 
 export const DEFAULT_TRACKER_OPTIONS = {
-  modelVariant: 'full',          // 'lite' (phones) | 'full' | 'heavy'
+  modelVariant: 'auto',          // 'auto' (full, or lite where full is too slow) | 'lite' | 'full' | 'heavy'
+  part: 'auto',                  // 'auto' | 'body' | 'hand' | 'face': what the user points the camera at → which models run
   hands: true,                   // run HandLandmarker (better pronation / wrist / fingers)
-  handsEvery: 1,                 // run hands every N frames (fixed lower bound; see `adaptive`)
   face: true,                    // run FaceLandmarker (head fitted to the face, mouth opening)
   adaptive: true,                // when inference is slower than the camera, run hands / face on alternate frames
   frameCanvas: null,             // <canvas>: every analysed frame is copied here, so picture and bones stay in sync
   delegate: 'GPU',               // 'GPU' with automatic CPU fallback, or 'CPU'
   autoDelegate: true,            // if GPU inference is pathologically slow (software GL), switch to CPU
   minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
-  minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5,
+  minHandDetectionConfidence: 0.35, minHandPresenceConfidence: 0.5, // the crops are known to contain a hand
   onStatus: null,                // (msg:string) => void
   // ...plus any pipeline option (inputMirrored, landmarkFilter, stabilizer, angles, fovY, ...)
 };
@@ -107,8 +108,15 @@ export async function createTracker({ video, onResult, options = {} }) {
   const info = { poseModel: null, handModel: null, faceModel: null, poseDelegate: null, handDelegate: null, faceDelegate: null };
 
   let pose = null, hand = null, face = null;
+  const costs = { pose: [], total: [] }; // recent milliseconds
+  const push = (a, v, n = 40) => { a.push(v); if (a.length > n) a.shift(); };
+  const med = (a) => [...a].sort((x, y) => x - y)[a.length >> 1] ?? 0;
+  let variant = null; // the pose model in use ('auto' resolved)
+  const LITE_KEY = 'bonesim.poseLite';
+  const remembered = () => { try { return localStorage.getItem(LITE_KEY) === '1'; } catch { return false; } };
   async function loadPose() {
-    const key = `pose_${o.modelVariant}`;
+    variant = o.modelVariant === 'auto' ? (variant === 'lite' || remembered() ? 'lite' : 'full') : o.modelVariant;
+    const key = `pose_${variant}`; costs.pose.length = 0;
     status(`loading ${key} …`);
     const { url, buffer } = await fetchFirst(MODEL_SOURCES[key], status);
     const { task, delegate } = await createWithFallback(PoseLandmarker, fileset, buffer, o.delegate, {
@@ -117,7 +125,7 @@ export async function createTracker({ video, onResult, options = {} }) {
       minTrackingConfidence: o.minTrackingConfidence,
     }, status);
     pose?.close(); pose = task;
-    Object.assign(info, { poseModel: url, poseDelegate: delegate, poseVariant: o.modelVariant });
+    Object.assign(info, { poseModel: url, poseDelegate: delegate, poseVariant: variant });
     status(`pose model ${key}: ${url.startsWith(VENDOR.href) ? 'local' : 'remote'} (${delegate})`);
   }
   async function loadHand() {
@@ -142,25 +150,60 @@ export async function createTracker({ video, onResult, options = {} }) {
   if (o.face) { try { await loadFace(); } catch (e) { status(`face tracking disabled: ${e.message}`); o.face = false; } }
   if (o.hands) { try { await loadHand(); } catch (e) { status(`hands disabled: ${e.message}`); o.hands = false; } }
 
-  // GPU sanity benchmark: some machines expose only a software WebGL; CPU (XNNPACK) is then much faster
-  let benchTimes = [], benchDone = !o.autoDelegate;
-  function benchmark(ms) {
-    if (benchDone || info.poseDelegate !== 'GPU') return;
-    benchTimes.push(ms);
-    if (benchTimes.length < 10) return;
-    benchDone = true;
-    const tail = benchTimes.slice(3).sort((a, b) => a - b);
-    const med = tail[tail.length >> 1];
-    if (med > 120) {
-      status(`GPU inference slow (${med.toFixed(0)} ms/frame) — switching to CPU`);
-      o.delegate = 'CPU';
-      loadPose().then(() => (o.hands ? loadHand() : null)).then(() => (o.face ? loadFace() : null)).catch((e) => status(`CPU fallback failed: ${e.message}`));
+  // GPU sanity check: some machines expose only a software WebGL; CPU (XNNPACK) is then much faster.
+  // After that, 'auto' falls back to the light pose model where the standard one is too slow.
+  let warm = 0, cpuChecked = !o.autoDelegate, switching = false;
+  function watchSpeed(ms) {
+    if (switching || ++warm < 5) return; // the first runs compile shaders
+    push(costs.pose, ms); if (costs.pose.length < 20) return; const m = med(costs.pose);
+    if (!cpuChecked && info.poseDelegate === 'GPU') {
+      cpuChecked = true;
+      if (m > 120) {
+        status(`GPU inference slow (${m.toFixed(0)} ms/frame) — switching to CPU`);
+        o.delegate = 'CPU'; switching = true;
+        loadPose().then(() => (o.hands ? loadHand() : null)).then(() => (o.face ? loadFace() : null))
+          .catch((e) => status(`CPU fallback failed: ${e.message}`)).finally(() => { switching = false; warm = 0; });
+        return;
+      }
+    }
+    if (o.modelVariant === 'auto' && variant === 'full' && (m > 40 || med(costs.total) > 75)) {
+      variant = 'lite'; switching = true; try { localStorage.setItem(LITE_KEY, '1'); } catch { /* private mode */ }
+      loadPose().catch((e) => status(`light model unavailable: ${e.message}`)).finally(() => { switching = false; warm = 0; });
     }
   }
   let running = false, rafId = 0, vfcId = 0, lastTs = 0, lastVideoTime = -1, frameNo = 0;
-  let lastHands = null, lastFace = null, fps = 0, lastFrameT = 0, busy = false;
+  let fps = 0, lastFrameT = 0, busy = false;
   let costMs = 0, stagger = false; // adaptive scheduling of the hand / face models
   const fctx = () => (o.frameCanvas ? (o.frameCanvas._ctx ||= o.frameCanvas.getContext('2d', { alpha: false })) : null);
+
+  // ---------- magnified crops (roi.js) ----------
+  const TILE = 256;
+  const makeCanvas = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; c._ctx = c.getContext('2d', { alpha: false }); return c; };
+  let handCanvas = null, faceCanvas = null;
+  function crop(c, src, tiles) { const g = c._ctx; g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height); for (const t of tiles) g.drawImage(src, t.sx, t.sy, t.sw, t.sh, t.dx, t.dy, t.dw, t.dh); }
+  /** where to look for hands: crops at the wrists of a body in view, else the whole frame; switch over after misses */
+  let handSearch = 'crop', handMisses = 0;
+  const parseHands = (hr) => (hr.landmarks || []).map((lm, i) => ({ landmarks: lm, worldLandmarks: hr.worldLandmarks?.[i], handedness: hr.handedness?.[i] ?? hr.handednesses?.[i] }));
+  function detectHands(src, ts, lm, W, H) {
+    const rois = handRois(lm, W, H); const useCrop = rois.length > 0 && rois[0].size < 0.6 * Math.min(W, H) && handSearch === 'crop';
+    let hands;
+    if (useCrop) {
+      handCanvas ||= makeCanvas(2 * TILE, TILE); const { tiles } = layoutHandTiles(rois, TILE); crop(handCanvas, src, tiles);
+      hands = parseHands(hand.detectForVideo(handCanvas, ts))
+        .map((h) => ({ ...h, landmarks: unmapLandmarks(h.landmarks, tiles, handCanvas.width, handCanvas.height, W, H) })).filter((h) => h.landmarks);
+      hands = dedupeHands(hands, W, H);
+    } else hands = parseHands(hand.detectForVideo(src, ts));
+    if (hands.length || !rois.length) handMisses = 0;
+    else if (++handMisses >= 10) { handMisses = 0; handSearch = handSearch === 'crop' ? 'full' : 'crop'; }
+    if (!hands.length && !rois.length) handSearch = 'crop';
+    return hands;
+  }
+  function detectFace(src, ts, lm, W, H) {
+    const r = faceRoi(lm, W, H); if (!r) return faceOf(face.detectForVideo(src, ts));
+    faceCanvas ||= makeCanvas(TILE, TILE); const t = [{ ...r, dx: 0, dy: 0, dw: TILE, dh: TILE }]; crop(faceCanvas, src, t);
+    const f = faceOf(face.detectForVideo(faceCanvas, ts)); if (!f) return null;
+    return { ...f, landmarks: unmapLandmarks(f.landmarks, t, TILE, TILE, W, H) };
+  }
   /** FaceLandmarker result → {landmarks, matrix, jawOpen} */
   function faceOf(fr) {
     const lm = fr?.faceLandmarks?.[0]; if (!lm) return null;
@@ -168,6 +211,19 @@ export async function createTracker({ video, onResult, options = {} }) {
     if (cats) for (const c of cats) if (c.categoryName === 'jawOpen') { jawOpen = c.score; break; }
     return { landmarks: lm, matrix: fr.facialTransformationMatrixes?.[0]?.data ?? null, jawOpen };
   }
+
+  // ---------- results of an earlier frame, carried along with the body ----------
+  // Hands and face are not analysed on every frame. Reusing old landmarks as they are would leave
+  // the hand behind the arm, so they are moved by what the wrist / face has moved since.
+  const KEEP_MS = 220; let hands0 = [], face0 = null;
+  const FACE_PTS = [0, 2, 5, 7, 8];
+  const faceRef = (lm) => (lm ? FACE_PTS.reduce((a, i) => [a[0] + lm[i].x / 5, a[1] + lm[i].y / 5], [0, 0]) : null);
+  function tagHand(h, lm, ts) { // which body wrist the hand hangs on
+    let ref = null, best = Infinity; const L = h.landmarks; const len = Math.max(1e-6, Math.hypot(L[0].x - L[9].x, L[0].y - L[9].y));
+    if (lm) for (const i of [15, 16]) { const d = Math.hypot(L[0].x - lm[i].x, L[0].y - lm[i].y); if (d < best && d < 1.5 * len) { best = d; ref = i; } }
+    return { h, ts, ref, at: ref === null ? null : [lm[ref].x, lm[ref].y] };
+  }
+  const carry = (r, lm) => { if (r.ref === null || !lm) return r.h; const dx = lm[r.ref].x - r.at[0], dy = lm[r.ref].y - r.at[1]; return { ...r.h, landmarks: shiftLandmarks(r.h.landmarks, dx, dy) }; };
   const hasVFC = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
   const schedule = () => {
     if (!running) return;
@@ -190,32 +246,37 @@ export async function createTracker({ video, onResult, options = {} }) {
         g.drawImage(video, 0, 0, W, H); src = c;
       }
       const t0 = performance.now();
-      const pr = pose.detectForVideo(src, ts);
-      benchmark(performance.now() - t0);
-      const every = Math.max(1, o.handsEvery);
-      const runHand = o.hands && hand && (frameNo % every === 0) && !(stagger && every === 1 && o.face && face && frameNo % 2 === 1);
-      const runFace = o.face && face && !(stagger && o.hands && hand && frameNo % 2 === 0);
-      let handsRes = lastHands;
+      // the chosen part decides which models run: fewer models → more frames per second
+      const wantPose = o.part !== 'hand' && o.part !== 'face', wantHand = o.hands && hand && o.part !== 'face', wantFace = o.face && face && o.part !== 'hand';
+      let lm = null, wl = null;
+      if (wantPose) {
+        const pr = pose.detectForVideo(src, ts); lm = pr.landmarks?.[0] ?? null; wl = pr.worldLandmarks?.[0] ?? null;
+        watchSpeed(performance.now() - t0);
+      }
+      const split = stagger && wantHand && wantFace; // alternate hands / face
+      const runHand = wantHand && !(split && frameNo % 2 === 1), runFace = wantFace && !(split && frameNo % 2 === 0);
       if (runHand) {
-        const hr = hand.detectForVideo(src, ts);
-        handsRes = (hr.landmarks || []).map((lm, i) => ({ landmarks: lm, worldLandmarks: hr.worldLandmarks?.[i], handedness: hr.handedness?.[i] ?? hr.handednesses?.[i] }));
-        lastHands = handsRes;
-      } else if (!o.hands) handsRes = null;
-      let faceRes = lastFace;
-      if (runFace) { faceRes = faceOf(face.detectForVideo(src, ts)); lastFace = faceRes; } else if (!o.face) faceRes = null;
+        const found = detectHands(src, ts, lm, W, H).map((h) => tagHand(h, lm, ts));
+        // a hand missed for a moment stays where its wrist goes instead of blinking
+        for (const r of hands0) if (found.length < 2 && r.ref !== null && ts - r.ts < KEEP_MS && !found.some((q) => q.ref === r.ref) && lm) found.push(r);
+        hands0 = found;
+      } else if (!wantHand) hands0 = [];
+      if (runFace) { const f = detectFace(src, ts, lm, W, H); if (f) face0 = { f, ts, at: faceRef(lm) }; else if (face0 && ts - face0.ts > KEEP_MS) face0 = null; } else if (!wantFace) face0 = null;
+      const handsRes = wantHand ? hands0.map((r) => (r.ts === ts ? r.h : carry(r, lm))) : null;
+      let faceRes = face0?.f ?? null;
+      if (face0 && face0.ts !== ts && face0.at && lm) { const c = faceRef(lm); faceRes = { ...face0.f, landmarks: shiftLandmarks(face0.f.landmarks, c[0] - face0.at[0], c[1] - face0.at[1]) }; }
       frameNo++;
+      const spent = performance.now() - t0; push(costs.total, spent);
       if (o.adaptive) { // slower than ≈ 24 fps → alternate hands / face; fast again → both every frame
-        const ms = (performance.now() - t0) * (stagger && runHand !== runFace ? 1.35 : 1);
-        costMs = costMs ? costMs + (ms - costMs) * 0.1 : ms;
-        if (frameNo > 15) stagger = costMs > 42 ? true : costMs < 28 ? false : stagger;
+        const ms = spent * (split ? 1.35 : 1); costMs = costMs ? costMs + (ms - costMs) * 0.1 : ms;
+        if (frameNo > 15) stagger = costMs > 200 ? false : costMs > 42 ? true : costMs < 28 ? false : stagger; // very slow: results of an earlier frame would be too old
       } else stagger = false;
-      const lm = pr.landmarks?.[0], wl = pr.worldLandmarks?.[0];
       // world landmarks carry no reliable visibility in some builds: copy from image landmarks
       const world = wl && lm ? wl.map((w, i) => ({ x: w.x, y: w.y, z: w.z, visibility: lm[i]?.visibility ?? w.visibility, presence: lm[i]?.presence ?? w.presence })) : null;
-      const res = pipeline.process({ t: ts, width: W, height: H, landmarks: lm || null, worldLandmarks: world, hands: handsRes, face: faceRes });
+      const res = pipeline.process({ t: ts, width: W, height: H, landmarks: lm, worldLandmarks: world, hands: handsRes, face: faceRes });
       const dt = lastFrameT ? (ts - lastFrameT) / 1000 : 0; lastFrameT = ts;
       if (dt > 0) fps = fps ? fps + (1 / dt - fps) * 0.1 : 1 / dt;
-      res.fps = fps; res.info = info; res.calibrating = pipeline.calibrating; res.inferenceMs = costMs; res.staggered = stagger;
+      res.fps = fps; res.info = info; res.calibrating = pipeline.calibrating; res.inferenceMs = costMs; res.staggered = stagger; res.width = W; res.height = H;
       onResult?.(res);
     } catch (e) {
       status(`tracking error: ${e.message ?? e}`);
@@ -233,11 +294,13 @@ export async function createTracker({ video, onResult, options = {} }) {
     async setOptions(opts = {}) {
       const prev = o; o = { ...o, ...opts };
       pipeline.setOptions(opts);
+      if (opts.part && opts.part !== prev.part) { hands0 = []; face0 = null; handSearch = 'crop'; stagger = false; costMs = 0; }
+      if (opts.modelVariant === 'auto') { variant = null; try { localStorage.removeItem(LITE_KEY); } catch { /* private mode */ } }
       if (opts.modelVariant && opts.modelVariant !== prev.modelVariant || opts.delegate && opts.delegate !== prev.delegate) await loadPose();
       if (o.hands && !hand) { try { await loadHand(); } catch (e) { status(`hands unavailable: ${e.message}`); o.hands = false; } }
-      if (!o.hands) lastHands = null;
+      if (!o.hands) hands0 = [];
       if (o.face && !face) { try { await loadFace(); } catch (e) { status(`face tracking unavailable: ${e.message}`); o.face = false; } }
-      if (!o.face) lastFace = null;
+      if (!o.face) face0 = null;
       if (opts.face !== undefined) pipeline.setOptions({ useFace: !!o.face });
     },
     get options() { return { ...o, ...pipeline.options }; },

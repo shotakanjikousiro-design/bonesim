@@ -178,7 +178,11 @@ export function computePose(body, opts = {}) {
   let trunk = normalize(sub(sm, pm), [0, 1, 0]);
   if (wTrunk < 1) trunk = normalize(add(scale(trunk, wTrunk), scale(normalize(o.gravityUp), 1 - wTrunk)), trunk);
   const Rt = frameXY(sub(sL, sR), trunk);             // thorax: X = R->L shoulder, Y = trunk
-  const Rp0 = frameXY(sub(hL, hR), trunk);            // pelvis with trunk as up-vector
+  // hips not in the picture: MediaPipe's guess of the hip line would turn / tilt the whole trunk away from
+  // what the shoulders show → the pelvis then takes the shoulder line (spine rotation and side bend ≈ 0)
+  let hipLine = sub(hL, hR);
+  if (wTrunk < 1) hipLine = add(scale(normalize(hipLine), wTrunk), scale(normalize(sub(sL, sR)), 1 - wTrunk));
+  const Rp0 = frameXY(hipLine, trunk);                // pelvis with trunk as up-vector
   const Xp = M.col(Rp0, 0);
 
   // lumbopelvic rhythm prior (sagittal split between pelvic tilt and lumbar flexion)
@@ -206,7 +210,7 @@ export function computePose(body, opts = {}) {
   const torsoVis = Math.min(shVis, hipVis);   // spine needs both girdles
 
   const pose = { root: { position: [0, 0, 0], quaternion: matToQuat(Rp) } };
-  conf.root = shVis * (0.3 + 0.7 * wTrunk);
+  conf.root = shVis * (0.6 + 0.4 * wTrunk);
 
   // spine: thorax rel. pelvis = Rx(flex) Rz(bend) Ry(rot)
   {

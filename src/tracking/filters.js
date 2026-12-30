@@ -39,13 +39,14 @@ export class OneEuroAngle extends OneEuroFilter {
 export class OneEuroVector {
   constructor({ minCutoff = 1, beta = 0, dCutoff = 1 } = {}) { Object.assign(this, { minCutoff, beta, dCutoff }); this.reset(); }
   reset() { this.x = undefined; this.dx = undefined; this.t = undefined; }
-  filter(x, t, alphaScale = 1) {
+  /** @param unit input units per unit of beta's speed (e.g. pixels per metre) */
+  filter(x, t, alphaScale = 1, unit = 1) {
     if (!this.x) { this.x = x.slice(); this.dx = x.map(() => 0); this.t = t; return this.x.slice(); }
     const dt = Math.max(1e-4, t - this.t); this.t = t;
     const ad = alphaFor(this.dCutoff, dt);
     let sp = 0;
     for (let i = 0; i < x.length; i++) { this.dx[i] += ad * ((x[i] - this.x[i]) / dt - this.dx[i]); sp += this.dx[i] * this.dx[i]; }
-    const a = alphaFor(this.minCutoff + this.beta * Math.sqrt(sp), dt) * alphaScale;
+    const a = alphaFor(this.minCutoff + this.beta * Math.sqrt(sp) / unit, dt) * alphaScale;
     for (let i = 0; i < x.length; i++) this.x[i] += a * (x[i] - this.x[i]);
     return this.x.slice();
   }
@@ -55,12 +56,12 @@ export class OneEuroVector {
 export class LandmarkFilter {
   constructor(params = {}) { this.params = params; this.filters = []; }
   reset() { this.filters = []; }
-  filter(points, t, vis) {
+  filter(points, t, vis, unit = 1) {
     return points.map((p, i) => {
       if (!p) return p;
       const f = (this.filters[i] ||= new OneEuroVector(this.params));
       const a = vis ? clamp(0.15 + vis[i], 0.15, 1) : 1;
-      return f.filter(p, t, a);
+      return f.filter(p, t, a, unit);
     });
   }
 }
