@@ -1,0 +1,21 @@
+// Runs the part model (models/limbnet.onnx) off the main thread, so the camera picture never waits for it.
+import * as ort from '../../vendor/onnxruntime/ort.wasm.min.mjs';
+import { decode } from './limbDecode.js';
+
+ort.env.wasm.wasmPaths = new URL('../../vendor/onnxruntime/', import.meta.url).href;
+ort.env.wasm.numThreads = 1; // threads need cross-origin isolation, which GitHub Pages does not offer
+let session = null, buf = null;
+
+self.onmessage = async ({ data }) => {
+  try {
+    if (data.type === 'init') {
+      session = await ort.InferenceSession.create(data.model, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
+      self.postMessage({ type: 'ready' }); return;
+    }
+    const { id, w, h } = data; const px = new Uint8ClampedArray(data.pixels), n = w * h; const t0 = performance.now();
+    if (!buf || buf.length !== 3 * n) buf = new Float32Array(3 * n);
+    for (let i = 0, j = 0; i < n; i++, j += 4) { buf[i] = px[j]; buf[n + i] = px[j + 1]; buf[2 * n + i] = px[j + 2]; }
+    const out = await session.run({ image: new ort.Tensor('float32', buf, [1, 3, h, w]) }); const m = out.maps;
+    self.postMessage({ type: 'result', id, ms: performance.now() - t0, ...decode(m.data, m.dims[2], m.dims[3]) });
+  } catch (e) { self.postMessage({ type: 'error', id: data.id, message: String(e?.message ?? e) }); }
+};

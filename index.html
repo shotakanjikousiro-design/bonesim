@@ -23,7 +23,7 @@
     <!-- light field: frames what is recognised, with the lead side markers of a radiograph -->
     <div id="field" hidden>
       <i class="tl"></i><i class="tr"></i><i class="bl"></i><i class="br"></i>
-      <b id="markL" class="mark"></b><b id="markR" class="mark"></b>
+      <button id="markL" class="mark" tabindex="-1"></button><button id="markR" class="mark" tabindex="-1"></button>
       <span id="camStatus"></span>
     </div>
 
@@ -62,6 +62,8 @@
         <div id="parts" role="radiogroup" aria-label="映す部位">
           <button data-part="auto" role="radio" aria-checked="true">自動</button>
           <button data-part="body" role="radio" aria-checked="false">全身</button>
+          <button data-part="arm" role="radio" aria-checked="false">腕</button>
+          <button data-part="leg" role="radio" aria-checked="false">脚</button>
           <button data-part="hand" role="radio" aria-checked="false">手</button>
           <button data-part="face" role="radio" aria-checked="false">顔</button>
         </div>
@@ -153,7 +155,8 @@
       <h3>うまく重ならないとき</h3>
       <ul class="hint">
         <li>手は、指先から手首まで画面に入る距離で映してください。</li>
-        <li>膝だけ、足首だけのように体のごく一部しか映っていないと、姿勢を正しく認識できません。骨盤から足まで、または肩から上が入るように映してください。</li>
+        <li>腕や脚だけを映すときは、画面下で「腕」「脚」を選ぶと確実です。肘や膝などの関節が1つ以上入るように映してください。</li>
+        <li>腕や脚だけの映像では、左右を取り違えることがあります。枠の R / L を押すと入れ替わります。</li>
         <li>真横からの撮影や、カメラに向けて伸ばした腕や脚は、奥行きの誤差が大きくなります。</li>
         <li>前腕の回内・回外は、手がはっきり映っているときに合いやすくなります。</li>
         <li>肩甲骨・鎖骨・膝蓋骨・背骨の細かい動きは映像からは見えないため、模型が推定しています。</li>

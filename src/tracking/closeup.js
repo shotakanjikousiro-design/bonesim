@@ -25,7 +25,7 @@ export function landmarkOk(l, minVis = 0.6, margin = 0.01) {
 
 export const FRAMINGS = {
   full: { label: '全身' }, upper: { label: '上半身' }, lower: { label: '下半身' }, headShoulders: { label: '顔・肩' },
-  face: { label: '顔' }, hand: { label: '手' }, none: { label: '—' },
+  face: { label: '顔' }, hand: { label: '手' }, arm: { label: '腕' }, leg: { label: '脚' }, none: { label: '—' },
 };
 
 /**

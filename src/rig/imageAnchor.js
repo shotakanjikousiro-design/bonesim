@@ -201,6 +201,13 @@ export function createImageAnchor(rig) {
     set('skull', new THREE.Matrix4().compose(goal, q, new THREE.Vector3(scale, scale, scale)));
   }
 
+  /** put a segment so that its REST geometry (world metres of rig.json) maps by v ↦ A v + b */
+  function place(segId, A, b) { // group frame = S (v − c)
+    const seg = segs[segId]; if (!seg) return;
+    const e = A.clone().multiply(seg.S.clone().invert()).elements, tr = seg.center.clone().applyMatrix3(A).add(b);
+    set(segId, new THREE.Matrix4().set(e[0], e[3], e[6], tr.x, e[1], e[4], e[7], tr.y, e[2], e[5], e[8], tr.z, 0, 0, 0, 1), false);
+  }
+
   /**
    * One hand from its 21 landmarks (root-local): carpals / metacarpals by a similarity fit (wrist,
    * MCP 2 / 3 / 5), each phalanx on its own landmark segment.
@@ -211,11 +218,6 @@ export function createImageAnchor(rig) {
     const x = SFX[side]; const V = (i) => V3(L[i]); const jc = (id) => V3(J[`${id}_${x}`].center);
     const sim = similarity([jc('radiocarpal'), jc('mcp2'), jc('mcp3'), jc('mcp5')], [V(0), V(5), V(9), V(17)]); if (!sim) return;
     const lin = (q, s) => new THREE.Matrix3().setFromMatrix4(new THREE.Matrix4().makeRotationFromQuaternion(q)).multiplyScalar(s);
-    const place = (segId, A, b) => { // world-rest v ↦ A v + b ; group frame = S (v − c)
-      const seg = segs[segId]; if (!seg) return;
-      const e = A.clone().multiply(seg.S.clone().invert()).elements, tr = seg.center.clone().applyMatrix3(A).add(b);
-      set(segId, new THREE.Matrix4().set(e[0], e[3], e[6], tr.x, e[1], e[4], e[7], tr.y, e[2], e[5], e[8], tr.z, 0, 0, 0, 1), false);
-    };
     const A0 = lin(sim.q, sim.s);
     for (const id of [...(forearm ? ['ulna', 'radius'] : []), 'carpalsProximal', 'hand']) place(`${id}_${x}`, A0, sim.t);
     const tip = (n) => V3(R.landmarks[`${n}Tip_${x}`]);
@@ -231,7 +233,7 @@ export function createImageAnchor(rig) {
     }
   }
 
-  return { begin, body, head, hand, position: pos, matrices: RL };
+  return { begin, body, head, hand, place, position: pos, matrices: RL };
 }
 
 /** least-squares similarity (Umeyama; rotation by Horn's quaternion method): target ≈ s·R·rest + t */

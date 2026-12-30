@@ -16,6 +16,9 @@ import { FilesetResolver, PoseLandmarker, HandLandmarker, FaceLandmarker } from 
 import { createPipeline } from './pipeline.js';
 import { handRois, layoutHandTiles, unmapLandmarks, faceRoi, dedupeHands, shiftLandmarks } from './roi.js';
 import { loadBinary, isOwnFile } from '../shared/binAsset.js';
+import { createLimbNet, limbRegion } from './limbNet.js';
+import { createLimbTracker, limbScale, sideFromBody } from './limbTrack.js';
+import { createSceneDecider, verifyBody, verifyHand, bodyRegion, personEvidence } from './scene.js';
 
 const VENDOR = new URL('../../vendor/mediapipe/', import.meta.url);
 const GCS = 'https://storage.googleapis.com/mediapipe-models';
@@ -30,7 +33,8 @@ export const WASM_SOURCES = [new URL('wasm', VENDOR).href.replace(/\/$/, ''), 'h
 
 export const DEFAULT_TRACKER_OPTIONS = {
   modelVariant: 'auto',          // 'auto' (full, or lite where full is too slow) | 'lite' | 'full' | 'heavy'
-  part: 'auto',                  // 'auto' | 'body' | 'hand' | 'face': what the user points the camera at → which models run
+  part: 'auto',                  // 'auto' | 'body' | 'arm' | 'leg' | 'hand' | 'face': what the user points the camera at → which models run
+  limbs: true,                   // part model: arms / legs on their own, and a check of what the other models claim
   hands: true,                   // run HandLandmarker (better pronation / wrist / fingers)
   face: true,                    // run FaceLandmarker (head fitted to the face, mouth opening)
   adaptive: true,                // when inference is slower than the camera, run hands / face on alternate frames
@@ -104,6 +108,7 @@ export async function createTracker({ video, onResult, options = {} }) {
   let o = { ...DEFAULT_TRACKER_OPTIONS, ...options };
   const status = (m) => { o.onStatus?.(m); };
   const pipeline = createPipeline(options);
+  const netLoading = o.limbs ? createLimbNet({ onStatus: status }) : null; netLoading?.catch(() => { /* reported where it is awaited */ });
   const fileset = await getFileset(status);
   const info = { poseModel: null, handModel: null, faceModel: null, poseDelegate: null, handDelegate: null, faceDelegate: null };
 
@@ -150,6 +155,15 @@ export async function createTracker({ video, onResult, options = {} }) {
   if (o.face) { try { await loadFace(); } catch (e) { status(`face tracking disabled: ${e.message}`); o.face = false; } }
   if (o.hands) { try { await loadHand(); } catch (e) { status(`hands disabled: ${e.message}`); o.hands = false; } }
 
+  // part model (limbNet.js): decides in 'auto' what is in the picture; tracks single arms and legs
+  // (loaded alongside the others; on a slow line tracking starts without it after a while)
+  let net = null;
+  if (netLoading) { status('loading part model …'); await Promise.race([netLoading.then((n) => { net = n; }).catch((e) => status(`part model unavailable: ${e.message}`)), new Promise((r) => { setTimeout(r, 15000); })]); }
+  const decider = createSceneDecider(), limbT = createLimbTracker(); let parts = null, netAt = -1e9, epoch = 0;
+  const FRESH_MS = 900;
+  /** scene to work on now; without the part model 'auto' behaves as 'body' (hands and face included) */
+  const sceneNow = () => (o.part !== 'auto' ? o.part : net?.ok ? decider.current : 'body');
+
   // GPU sanity check: some machines expose only a software WebGL; CPU (XNNPACK) is then much faster.
   // After that, 'auto' falls back to the light pose model where the standard one is too slow.
   let warm = 0, cpuChecked = !o.autoDelegate, switching = false;
@@ -184,15 +198,14 @@ export async function createTracker({ video, onResult, options = {} }) {
   /** where to look for hands: crops at the wrists of a body in view, else the whole frame; switch over after misses */
   let handSearch = 'crop', handMisses = 0;
   const parseHands = (hr) => (hr.landmarks || []).map((lm, i) => ({ landmarks: lm, worldLandmarks: hr.worldLandmarks?.[i], handedness: hr.handedness?.[i] ?? hr.handednesses?.[i] }));
+  function cropHands(src, ts, rois, W, H) {
+    handCanvas ||= makeCanvas(2 * TILE, TILE); const { tiles } = layoutHandTiles(rois, TILE); crop(handCanvas, src, tiles);
+    return dedupeHands(parseHands(hand.detectForVideo(handCanvas, ts))
+      .map((h) => ({ ...h, landmarks: unmapLandmarks(h.landmarks, tiles, handCanvas.width, handCanvas.height, W, H) })).filter((h) => h.landmarks), W, H);
+  }
   function detectHands(src, ts, lm, W, H) {
     const rois = handRois(lm, W, H); const useCrop = rois.length > 0 && rois[0].size < 0.6 * Math.min(W, H) && handSearch === 'crop';
-    let hands;
-    if (useCrop) {
-      handCanvas ||= makeCanvas(2 * TILE, TILE); const { tiles } = layoutHandTiles(rois, TILE); crop(handCanvas, src, tiles);
-      hands = parseHands(hand.detectForVideo(handCanvas, ts))
-        .map((h) => ({ ...h, landmarks: unmapLandmarks(h.landmarks, tiles, handCanvas.width, handCanvas.height, W, H) })).filter((h) => h.landmarks);
-      hands = dedupeHands(hands, W, H);
-    } else hands = parseHands(hand.detectForVideo(src, ts));
+    const hands = useCrop ? cropHands(src, ts, rois, W, H) : parseHands(hand.detectForVideo(src, ts));
     if (hands.length || !rois.length) handMisses = 0;
     else if (++handMisses >= 10) { handMisses = 0; handSearch = handSearch === 'crop' ? 'full' : 'crop'; }
     if (!hands.length && !rois.length) handSearch = 'crop';
@@ -229,14 +242,83 @@ export async function createTracker({ video, onResult, options = {} }) {
     if (!running) return;
     if (hasVFC) vfcId = video.requestVideoFrameCallback(step); else rafId = requestAnimationFrame(step);
   };
+  const count = (ts) => { const dt = lastFrameT ? (ts - lastFrameT) / 1000 : 0; lastFrameT = ts; if (dt > 0) fps = fps ? fps + (1 / dt - fps) * 0.1 : 1 / dt; };
+  const common = (res, W, H) => Object.assign(res, { fps, info, calibrating: pipeline.calibrating, inferenceMs: costMs, staggered: stagger, width: W, height: H, scene: sceneNow(), partMs: net?.ms ?? null, parts });
+
+  /** strictly rising clock: MediaPipe stops for good when a model is given the same time twice */
+  const tick = () => { let t = performance.now(); if (t <= lastTs) t = lastTs + 1; lastTs = t; return t; };
+  let failed = 0;
+  /** a model graph that has failed once keeps failing: load the models again */
+  function onError(e) {
+    status(`tracking error: ${e.message ?? e}`); if (++failed < 3 || switching) return; failed = 0; switching = true;
+    loadPose().then(() => (o.hands ? loadHand() : null)).then(() => (o.face ? loadFace() : null)).catch((q) => status(`reload failed: ${q.message}`)).finally(() => { switching = false; });
+  }
+
+  // ---------- an arm or a leg on its own ----------
+  let back = null, limbNo = 0, bodySeen = null, sideAt = -1e9, askAt = -1e9, handAt = -1e9;
+  /** the hand model on a close-up of each arm's hand */
+  function armHands(src, t, arms, W, H) {
+    const rois = arms.slice(0, 2).filter((T) => T.px.wrist && !T.px.wrist.inferred).map((T, i) => {
+      const w = T.px.wrist, h = T.px.hand, e = T.px.elbow; const d = h ? [h.x - w.x, h.y - w.y] : e ? [(w.x - e.x) * 0.33, (w.y - e.y) * 0.33] : [0, 0];
+      return { side: i ? 'right' : 'left', cx: w.x + d[0], cy: w.y + d[1], size: Math.max(0.42 * T.scale, 0.08 * Math.max(W, H)) };
+    });
+    return rois.length ? cropHands(src, t, rois, W, H) : [];
+  }
+  async function limbStep(scene) {
+    const mine = epoch, W = video.videoWidth, H = video.videoHeight; const ts = tick();
+    back ||= makeCanvas(W, H); if (back.width !== W || back.height !== H) { back.width = W; back.height = H; }
+    back._ctx.drawImage(video, 0, 0, W, H); // analysed and shown: the same picture (as in the body path)
+    // close-up pass on the tracked limb; every few frames, and while searching, the whole picture
+    const own = limbT.tracks.filter((T) => T.type === scene);
+    const region = own.length === 1 && limbNo++ % 5 !== 0 ? limbRegion(own[0], W, H) : null;
+    const r = await net.detect(back, W, H, region); if (mine !== epoch || !running) return; if (!r) return;
+    if (r.full) { parts = r; netAt = ts; } // a doubtful arm: does the hand model see its hand?
+    const arm = scene === 'none' && o.part === 'auto' && o.hands && hand ? r.limbs.find((L) => L.type === 'arm' && L.score > 0.28 && L.pts.wrist && !L.pts.wrist.inferred) : null;
+    if (arm && ts - handAt > 300 && armHands(back, tick(), [{ px: arm.pts, scale: limbScale(arm) }], W, H).some((h) => verifyHand(h.landmarks, r, W / H, 0.18))) handAt = ts;
+    decider.update({ parts: r, body: null, close: !r.full, hand: ts - handAt < 1500 }, o.part);
+    // is there a whole person after all? ask the body model now and then, and check its answer close up
+    if (o.part === 'auto' && (r.full || scene === 'none') && ts - askAt > (scene === 'none' ? 350 : 1200) && (scene === 'none' || personEvidence(r.evidence) >= 1)) {
+      askAt = ts; const lm = pose.detectForVideo(back, tick()).landmarks?.[0];
+      if (lm) { const q = await net.detect(back, W, H, bodyRegion(lm, W, H)); if (mine !== epoch || !running) return; if (q) { const body = verifyBody(lm, q, W / H); if (body.ratio >= 0.5) { q.body = body; for (let i = 0; i < 2; i++) decider.update({ parts: q, body }, o.part); parts = q; } } }
+    }
+    let want = scene === 'none' ? [] : r.limbs.filter((L) => L.type === scene && L.score > (o.part === 'auto' ? 0.26 : 0.2) && !(region && L.extent < 0.12 * region.w)).slice(0, region ? 1 : 2);
+    if (want.length > 1) { const [A, B] = want, q = limbScale(A) / Math.max(1e-6, limbScale(B)); if (B.score < Math.max(0.4, 0.75 * A.score) || q > 2 || q < 0.5) want = [A]; } // a second limb has to be as clear, and about as large
+    limbT.update(want, ts); const tracks = limbT.tracks.filter((T) => T.type === scene && T.rank < 2 && (T.hits > 1 || o.part !== 'auto')).sort((a, b) => a.rank - b.rank);
+    let hands = null;
+    if (scene === 'arm' && o.hands && hand && tracks.length) {
+      hands = armHands(back, tick(), tracks, W, H).filter((h) => o.part === 'arm' || !r.full || verifyHand(h.landmarks, r, W / H, 0.18)); if (hands.length) handAt = ts;
+      for (const h of hands || []) { // the hand model tells left from right better than the look of an arm does
+        const near = tracks.filter((T) => T.px.wrist).sort((x, y) => Math.hypot(x.px.wrist.x - h.landmarks[0].x * W, x.px.wrist.y - h.landmarks[0].y * H) - Math.hypot(y.px.wrist.x - h.landmarks[0].x * W, y.px.wrist.y - h.landmarks[0].y * H))[0];
+        const c = h.handedness?.[0]; if (near && c?.score > 0.8) limbT.vote(near, c.categoryName === 'Left' ? 'left' : 'right', 0.15);
+      }
+    }
+    // the body that was in the picture just before knows which leg / arm this is …
+    if (bodySeen && ts - bodySeen.ts < 1500) for (const T of tracks) if (!T.sure) { const s = sideFromBody(T, bodySeen.lm, W, H); if (s) limbT.vote(T, s, 0.6); }
+    // … and with both legs in view the body model can be asked now and then
+    if (scene === 'leg' && tracks.length > 1 && !tracks[0].sure && ts - sideAt > 600) {
+      sideAt = ts; const lm = pose.detectForVideo(back, tick()).landmarks?.[0]; const s = lm ? tracks.slice(0, 2).map((T) => sideFromBody(T, lm, W, H)) : [];
+      if (s[0] && s[1] && s[0] !== s[1]) { limbT.vote(tracks[0], s[0], 0.3); limbT.vote(tracks[1], s[1], 0.3); }
+    }
+    const g = fctx(); if (g) { const c = o.frameCanvas; if (c.width !== W || c.height !== H) { c.width = W; c.height = H; } g.drawImage(back, 0, 0, W, H); }
+    const res = pipeline.process({ t: ts, width: W, height: H, landmarks: null, worldLandmarks: null, hands, face: null });
+    count(ts); costMs = performance.now() - ts;
+    Object.assign(res, { limbs: tracks, pose: null, head: null, jaw: null, faceLandmarks: null, framing: scene === 'none' ? 'none' : scene, detected: tracks.length > 0, confidence: tracks.length ? 1 : 0 });
+    onResult?.(common(res, W, H));
+  }
+
   function step() {
     schedule();
     if (busy || !pose || video.readyState < 2 || !video.videoWidth) return;
     if (!hasVFC && video.currentTime === lastVideoTime) return;
     lastVideoTime = video.currentTime;
+    const scene = sceneNow();
+    if (net?.ok && (scene === 'arm' || scene === 'leg' || scene === 'none')) {
+      if (net.busy) return; busy = true;
+      limbStep(scene).then(() => { failed = 0; }, onError).finally(() => { busy = false; }); return;
+    }
     busy = true;
     try {
-      let ts = performance.now(); if (ts <= lastTs) ts = lastTs + 1; lastTs = ts;
+      const ts = tick();
       // Freeze the frame: all models analyse the same picture, and that picture is what is shown
       // under the bones (a live <video> would already be a few frames ahead of the overlay).
       const W = video.videoWidth, H = video.videoHeight; let src = video;
@@ -247,21 +329,33 @@ export async function createTracker({ video, onResult, options = {} }) {
       }
       const t0 = performance.now();
       // the chosen part decides which models run: fewer models → more frames per second
-      const wantPose = o.part !== 'hand' && o.part !== 'face', wantHand = o.hands && hand && o.part !== 'face', wantFace = o.face && face && o.part !== 'hand';
+      const wantPose = scene === 'body', wantHand = o.hands && hand && scene !== 'face', wantFace = o.face && face && scene !== 'hand';
       let lm = null, wl = null;
       if (wantPose) {
         const pr = pose.detectForVideo(src, ts); lm = pr.landmarks?.[0] ?? null; wl = pr.worldLandmarks?.[0] ?? null;
         watchSpeed(performance.now() - t0);
       }
+      // look again a few times per second whether this is still what is in the picture
+      if (net?.ok && !net.busy && ts - netAt > (o.part !== 'auto' ? 700 : scene === 'body' && parts?.body?.ratio > 0.6 ? 500 : 250)) {
+        netAt = ts; const mine = epoch, at = lm;
+        net.detect(src, W, H, bodyRegion(at, W, H)).then((r) => { if (!r || mine !== epoch) return; parts = r; if (scene === 'body') { parts.body = verifyBody(at, r, W / H); if (at && parts.body.ratio > 0.7) bodySeen = { lm: at, ts: performance.now() }; } decider.update({ parts: r, body: at ? parts.body : null }, o.part); });
+      }
+      const auto = o.part === 'auto' && parts && ts - (parts.at ?? 0) < FRESH_MS;
       const split = stagger && wantHand && wantFace; // alternate hands / face
       const runHand = wantHand && !(split && frameNo % 2 === 1), runFace = wantFace && !(split && frameNo % 2 === 0);
       if (runHand) {
-        const found = detectHands(src, ts, lm, W, H).map((h) => tagHand(h, lm, ts));
+        const isHand = (h) => { // a foot can look like a hand
+          if (o.part !== 'auto' || !net?.ok) return true; const p = h.landmarks[0], size = Math.hypot(p.x - h.landmarks[9].x, p.y - h.landmarks[9].y);
+          const atWrist = !!lm && [15, 16].some((i) => Math.hypot(lm[i].x - p.x, lm[i].y - p.y) < 1.2 * size); if (!auto) return atWrist;
+          const R = parts.region; if (R && (p.x * W < R.x || p.x * W > R.x + R.w || p.y * H < R.y || p.y * H > R.y + R.h)) return atWrist; // not looked at there
+          return verifyHand(h.landmarks, parts, W / H, atWrist && parts.body?.ratio > 0.5 ? 0.08 : 0.25);
+        };
+        const found = detectHands(src, ts, lm, W, H).filter(isHand).map((h) => tagHand(h, lm, ts));
         // a hand missed for a moment stays where its wrist goes instead of blinking
         for (const r of hands0) if (found.length < 2 && r.ref !== null && ts - r.ts < KEEP_MS && !found.some((q) => q.ref === r.ref) && lm) found.push(r);
         hands0 = found;
       } else if (!wantHand) hands0 = [];
-      if (runFace) { const f = detectFace(src, ts, lm, W, H); if (f) face0 = { f, ts, at: faceRef(lm) }; else if (face0 && ts - face0.ts > KEEP_MS) face0 = null; } else if (!wantFace) face0 = null;
+      if (runFace) { const f = auto && parts.evidence.head < 0.25 ? null : detectFace(src, ts, lm, W, H); if (f) face0 = { f, ts, at: faceRef(lm) }; else if (face0 && ts - face0.ts > KEEP_MS) face0 = null; } else if (!wantFace) face0 = null;
       const handsRes = wantHand ? hands0.map((r) => (r.ts === ts ? r.h : carry(r, lm))) : null;
       let faceRes = face0?.f ?? null;
       if (face0 && face0.ts !== ts && face0.at && lm) { const c = faceRef(lm); faceRes = { ...face0.f, landmarks: shiftLandmarks(face0.f.landmarks, c[0] - face0.at[0], c[1] - face0.at[1]) }; }
@@ -274,16 +368,14 @@ export async function createTracker({ video, onResult, options = {} }) {
       // world landmarks carry no reliable visibility in some builds: copy from image landmarks
       const world = wl && lm ? wl.map((w, i) => ({ x: w.x, y: w.y, z: w.z, visibility: lm[i]?.visibility ?? w.visibility, presence: lm[i]?.presence ?? w.presence })) : null;
       const res = pipeline.process({ t: ts, width: W, height: H, landmarks: lm, worldLandmarks: world, hands: handsRes, face: faceRes });
-      const dt = lastFrameT ? (ts - lastFrameT) / 1000 : 0; lastFrameT = ts;
-      if (dt > 0) fps = fps ? fps + (1 / dt - fps) * 0.1 : 1 / dt;
-      res.fps = fps; res.info = info; res.calibrating = pipeline.calibrating; res.inferenceMs = costMs; res.staggered = stagger; res.width = W; res.height = H;
-      onResult?.(res);
+      count(ts); if (auto && scene === 'body') res.verified = parts.body;
+      onResult?.(common(res, W, H)); failed = 0;
     } catch (e) {
-      status(`tracking error: ${e.message ?? e}`);
+      onError(e);
     } finally { busy = false; }
   }
 
-  const stop = () => { running = false; if (hasVFC && vfcId) video.cancelVideoFrameCallback?.(vfcId); cancelAnimationFrame(rafId); };
+  const stop = () => { running = false; epoch++; parts = null; decider.reset(); limbT.reset(); if (hasVFC && vfcId) video.cancelVideoFrameCallback?.(vfcId); cancelAnimationFrame(rafId); };
   return {
     start() { if (running) return; running = true; schedule(); },
     stop,
@@ -294,7 +386,7 @@ export async function createTracker({ video, onResult, options = {} }) {
     async setOptions(opts = {}) {
       const prev = o; o = { ...o, ...opts };
       pipeline.setOptions(opts);
-      if (opts.part && opts.part !== prev.part) { hands0 = []; face0 = null; handSearch = 'crop'; stagger = false; costMs = 0; }
+      if (opts.part && opts.part !== prev.part) { epoch++; hands0 = []; face0 = null; parts = null; handSearch = 'crop'; stagger = false; costMs = 0; decider.reset(); limbT.reset(); }
       if (opts.modelVariant === 'auto') { variant = null; try { localStorage.removeItem(LITE_KEY); } catch { /* private mode */ } }
       if (opts.modelVariant && opts.modelVariant !== prev.modelVariant || opts.delegate && opts.delegate !== prev.delegate) await loadPose();
       if (o.hands && !hand) { try { await loadHand(); } catch (e) { status(`hands unavailable: ${e.message}`); o.hands = false; } }
@@ -305,7 +397,9 @@ export async function createTracker({ video, onResult, options = {} }) {
     },
     get options() { return { ...o, ...pipeline.options }; },
     get info() { return info; },
+    /** the user corrects left / right of the limb in view */
+    setLimbSide(side) { const T = limbT.tracks.find((q) => q.rank === 0); if (T) limbT.setSide(T.id, side); },
     pipeline,
-    dispose() { stop(); pose?.close(); hand?.close(); face?.close(); pose = hand = face = null; },
+    dispose() { stop(); netLoading?.then((n) => n.dispose()).catch(() => { /* never loaded */ }); pose?.close(); hand?.close(); face?.close(); pose = hand = face = null; },
   };
 }

@@ -14,6 +14,8 @@
 // =====================================================================
 import * as THREE from 'three';
 import { createImageAnchor } from '../rig/imageAnchor.js';
+import { createLimbPlacer } from '../rig/limbPlace.js';
+import { liftLimb } from '../tracking/limbTrack.js';
 import { landmarkOk } from '../tracking/closeup.js';
 import { OneEuroFilter } from '../tracking/filters.js';
 
@@ -25,7 +27,8 @@ const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const smooth = (v, a, b) => { const t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 
 export function createOverlay({ rig }) {
-  const anchor = createImageAnchor(rig);
+  const anchor = createImageAnchor(rig), placer = createLimbPlacer({ rig, anchor });
+  const ALL = rig.order.map((q) => q.id);
   let seen, vis, shown, lastT, dims, depthF, depthKind;
   function reset() { seen = new Float64Array(33); vis = new Float64Array(33); shown = {}; lastT = undefined; depthF = new OneEuroFilter({ minCutoff: 0.8, beta: 6, dCutoff: 1 }); depthKind = null; }
   reset();
@@ -40,7 +43,31 @@ export function createOverlay({ rig }) {
   /** on/off with hysteresis, so bones do not flicker at the picture edge */
   const latch = (key, v) => (shown[key] = v > (shown[key] ? 0.3 : 0.55));
 
+  /** arms / legs on their own: every bone straight onto its joints, nothing else is drawn */
+  function solveLimbs(res) {
+    const W = res.width, H = res.height, fovY = res.camera?.fovY ?? 55, f = (H / 2) / Math.tan(fovY * Math.PI / 360);
+    rig.setPose({}, { useRoot: false, fast: true }); anchor.begin(); const on = new Set(), taken = new Set();
+    for (const L of res.limbs) {
+      const key = L.type + L.side; if (taken.has(key)) continue; taken.add(key);
+      const p3 = liftLimb(L, { f, cx: W / 2, cy: H / 2 }); if (!p3) continue;
+      const p = Object.fromEntries(Object.entries(p3).map(([k, v]) => [k, new THREE.Vector3(...v)]));
+      if (L.type === 'leg') { placer.leg(L.side, p).forEach((id) => on.add(id)); continue; }
+      let hand = null;
+      if (L.px.wrist) { // finger landmarks belonging to this wrist, slid along the viewing ray to its depth
+        const d = (h) => Math.hypot(h.landmarks2D[0].x * W - L.px.wrist.x, h.landmarks2D[0].y * H - L.px.wrist.y);
+        const h = (res.hands || []).filter((q) => q.cameraPoints).sort((a, b) => d(a) - d(b))[0];
+        if (h && d(h) < 0.16 * L.scale) {
+          const at = [h.landmarks2D[0].x * W, h.landmarks2D[0].y * H], D = -p.wrist.z; p.wrist.set((at[0] - W / 2) * D / f, -(at[1] - H / 2) * D / f, -D); // the hand model sees the wrist best
+          const s = D / -h.cameraPoints[0][2]; hand = h.cameraPoints.map((q) => q.map((v) => v * s));
+        }
+      }
+      placer.arm(L.side, p, hand).forEach((id) => on.add(id));
+    }
+    return { mode: on.size ? 'persp' : 'none', T: new THREE.Vector3(), fovY, framing: res.framing, hidden: ALL.filter((id) => !on.has(id)), exempt: new Set(on), handsShown: {}, confidence: null };
+  }
+
   function solve(res) {
+    if (res.limbs) return res.limbs.length ? solveLimbs(res) : { mode: 'none', framing: res.framing };
     applyDims(res.dims);
     const t = (res.t ?? 0) / 1000; const dt = lastT === undefined ? 1 : clamp(t - lastT, 0.001, 1); lastT = t;
     const lm2 = res.landmarks2D, n = lm2?.normalized; const W = lm2?.width ?? res.width ?? 640, H = lm2?.height ?? res.height ?? 480;
@@ -51,6 +78,8 @@ export function createOverlay({ rig }) {
       seen[i] += (v - seen[i]) * (1 - Math.exp(-dt / (v > seen[i] ? 0.05 : 0.1)));
       vis[i] += ((l ? Math.min(l.visibility ?? 1, l.presence ?? 1) : 0) - vis[i]) * (1 - Math.exp(-dt / 0.15));
     }
+    const veto = res.verified && res.verified.ratio < 0.85 ? res.verified.joints : null; // joints the part model does not find
+    if (veto) for (const [i, c] of Object.entries(veto)) if (c < 0.1) seen[i] *= Math.exp(-dt / 0.12);
     const framing = res.framing || 'none';
     const hands = (res.hands || []).filter((h) => h.cameraPoints);
     const handOnly = framing === 'hand' || (!res.pose && !res.head && hands.length > 0);

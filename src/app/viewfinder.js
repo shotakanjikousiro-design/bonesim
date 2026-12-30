@@ -12,6 +12,8 @@ import { bodyScalePx } from '../tracking/roi.js';
 
 const FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
 const LIMBS = [[11, 13, 0.12], [13, 15, 0.095], [12, 14, 0.12], [14, 16, 0.095], [23, 25, 0.185], [25, 27, 0.125], [24, 26, 0.185], [26, 28, 0.125], [29, 31, 0.1], [30, 32, 0.1], [27, 29, 0.09], [28, 30, 0.09]];
+/** limb parts for the shade: [from, to, width in m] */
+const LIMB_PARTS = { arm: [['shoulder', 'elbow', 0.12], ['elbow', 'wrist', 0.095], ['wrist', 'hand', 0.1]], leg: [['hip', 'knee', 0.17], ['knee', 'ankle', 0.12], ['ankle', 'heel', 0.09], ['ankle', 'toe', 0.1], ['heel', 'toe', 0.1]] };
 const CHAINS = [[0, 1, 2, 3, 4], [0, 5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [0, 17, 18, 19, 20]];
 const inPicture = (l, v = 0.25) => landmarkOk(l, v, 0.04);
 const handLen = (P) => Math.max(Math.hypot(P[0][0] - P[9][0], P[0][1] - P[9][1]), 1.1 * Math.hypot(P[5][0] - P[17][0], P[5][1] - P[17][1]));
@@ -45,6 +47,9 @@ export function drawShade(g, res, W, H) {
     }
     for (const [a, b, w] of LIMBS) if (inPicture(n[a]) && inPicture(n[b])) { g.lineWidth = w * s; g.beginPath(); g.moveTo(...P(a)); g.lineTo(...P(b)); g.stroke(); }
   }
+  for (const L of res.limbs || []) for (const [a, b, w] of LIMB_PARTS[L.type]) {
+    const p = L.px[a], q = L.px[b]; if (!p || !q) continue; g.lineWidth = w * L.scale; g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(q.x, q.y); g.stroke();
+  }
   const head = headOutline(res, W, H, s); if (head) poly(head);
   for (const h of res.hands || []) {
     const Q = h.landmarks2D.map((l) => [l.x * W, l.y * H]); const len = handLen(Q); g.lineWidth = 0.24 * len;
@@ -61,10 +66,14 @@ export function fieldOf(res, W, H) {
   if (s) for (let i = 11; i < 33; i++) if (inPicture(n[i], 0.4)) add(n[i].x * W, n[i].y * H, 0.09 * s);
   for (const p of headOutline(res, W, H, s) || []) add(...p);
   for (const h of res.hands || []) { const Q = h.landmarks2D.map((l) => [l.x * W, l.y * H]); const r = 0.2 * handLen(Q); for (const q of Q) add(q[0], q[1], r); }
+  for (const L of res.limbs || []) for (const p of Object.values(L.px)) if (!p.inferred) add(p.x, p.y, 0.07 * L.scale);
   if (!Number.isFinite(x0)) return null;
   let left = '', right = '';
   const pair = (l, r) => { if (Math.abs(l - r) < 0.02) return; left = r < l ? 'R' : 'L'; right = r < l ? 'L' : 'R'; };
-  if (n && inPicture(n[11], 0.4) && inPicture(n[12], 0.4)) pair(n[11].x, n[12].x);
+  if (res.limbs) {
+    const mark = (L) => (L.side === 'left' ? 'L' : 'R') + (L.sure ? '' : '?'), mid = (L) => { const v = Object.values(L.px); return v.reduce((a, p) => a + p.x, 0) / v.length; };
+    const Ls = [...res.limbs].sort((a, b) => mid(a) - mid(b)); if (Ls.length) left = mark(Ls[0]); if (Ls.length > 1) right = mark(Ls[1]);
+  } else if (n && inPicture(n[11], 0.4) && inPicture(n[12], 0.4)) pair(n[11].x, n[12].x);
   else if (n && inPicture(n[23], 0.4) && inPicture(n[24], 0.4)) pair(n[23].x, n[24].x);
   else if (res.faceLandmarks) pair(res.faceLandmarks[454].x, res.faceLandmarks[234].x);
   else if (res.hands?.length === 1) left = res.hands[0].side === 'left' ? 'L' : 'R';
@@ -76,6 +85,11 @@ export function fieldOf(res, W, H) {
 /** short label: 上半身と両手, 右手, 顔（開口 12°） … */
 export function describe(res) {
   if (!res?.detected) return '';
+  if (res.limbs) {
+    const type = res.limbs[0].type; if (res.limbs.length > 1) return type === 'arm' ? '両腕' : '両脚';
+    const L = res.limbs[0], side = !L.sure ? '' : L.side === 'left' ? '左' : '右'; const has = (k) => L.px[k] && !L.px[k].inferred;
+    return side + (type === 'arm' ? '腕' : has('knee') || has('hip') || !has('toe') ? '脚' : '足');
+  }
   const hs = (res.hands || []).filter((h) => h.cameraPoints).map((h) => h.side);
   const hand = hs.length > 1 ? '両手' : hs[0] === 'left' ? '左手' : hs[0] === 'right' ? '右手' : '';
   if (res.framing === 'hand') return hand;
@@ -89,8 +103,10 @@ export function coach(res, { part = 'auto', luma = 128, lostMs = 0 } = {}) {
   if (!res?.detected) {
     if (lostMs < 1500) return '';
     if (luma < 35) return '暗くて認識できません。明るい場所で映してください';
-    return { auto: '人の体、手、顔のどれかを映してください', body: '頭から足先まで入るように離れてください', hand: '指先から手首まで入るように手を映してください', face: '顔を正面から映してください' }[part];
+    if (part === 'auto' && lostMs > 6000) return '認識できないときは、下で「腕」「脚」などを選んでください';
+    return { auto: '体、腕、脚、手、顔のどれかを映してください', body: '頭から足先まで入るように離れてください', arm: '肘か手首が入るように腕を映してください', leg: '膝か足首が入るように脚を映してください', hand: '指先から手首まで入るように手を映してください', face: '顔を正面から映してください' }[part];
   }
+  if (res.limbs?.length && res.limbs.some((L) => !L.sure && L.hits < 90)) return '左右が違うときは R / L を押してください';
   const n = res.landmarks2D?.normalized;
   if (part === 'body' && n) {
     const out = (ids) => ids.every((i) => n[i].y > 1.0);

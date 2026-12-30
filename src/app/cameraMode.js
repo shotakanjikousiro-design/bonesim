@@ -27,7 +27,7 @@ export function createCameraMode({ renderer, scene, rig, viewport, video, simCam
   const introCam = new THREE.PerspectiveCamera(24, 1, 0.1, 50);
   const overlay = createOverlay({ rig });
   const demoCanvas = $('demo2d'), frameCanvas = $('camFrame'), shadeCanvas = $('shade'), field = $('field');
-  const prefs = { mix: 70, part: 'auto', ...load(UI_KEY) };
+  const prefs = { mix: 70, part: 'auto', ...load(UI_KEY) }; prefs.part = 'auto'; // a part chosen yesterday would puzzle today
 
   let view = { mode: 'none' }, last = null, lastGood = -1e9, lostSince = 0;
   let active = false, tracker = null, stream = null, facing = 'user', starting = false, resume = false;
@@ -67,6 +67,8 @@ export function createCameraMode({ renderer, scene, rig, viewport, video, simCam
     tracker?.setOptions({ part: p }); overlay.reset(); lostSince = performance.now(); say('');
   }
   partButtons.forEach((b) => b.addEventListener('click', () => setPart(b.dataset.part)));
+  // an arm or a leg alone does not always show which side it is: tapping the marker swaps R and L
+  for (const id of ['markL', 'markR']) $(id).addEventListener('click', () => { const L = last?.limbs?.find((q) => q.rank === 0); if (L) tracker?.setLimbSide(L.side === 'left' ? 'right' : 'left'); });
   $('shutter').addEventListener('click', capture);
   $('reviewClose').addEventListener('click', () => $('review').close());
   $('review').addEventListener('close', () => { URL.revokeObjectURL($('reviewImg').src); $('reviewImg').removeAttribute('src'); });
@@ -224,7 +226,7 @@ export function createCameraMode({ renderer, scene, rig, viewport, video, simCam
     // keep the frame on the visible part of the screen, clear of the buttons
     const vw = viewport.clientWidth, vh = viewport.clientHeight; const under = t[0] < 150 || t[2] > vw - 100; t = [Math.max(8, t[0]), Math.max(under ? 84 : 34, t[1]), Math.min(r.area.x + r.area.w - 8, t[2]), Math.min(fieldFloor(), t[3])];
     const now = performance.now(), a = 1 - Math.exp(-(now - boxT) / 110); boxT = now; box = box ? box.map((v, i) => v + (t[i] - v) * a) : t;
-    field.hidden = false; field.classList.toggle('searching', !f); field.classList.toggle('small', box[2] - box[0] < 130);
+    field.hidden = false; field.classList.toggle('searching', !f); field.classList.toggle('small', box[2] - box[0] < 130); field.classList.toggle('swap', !!f && !!res.limbs);
     field.style.transform = `translate(${box[0].toFixed(1)}px, ${box[1].toFixed(1)}px)`; field.style.width = `${Math.max(40, box[2] - box[0]).toFixed(1)}px`; field.style.height = `${Math.max(40, box[3] - box[1]).toFixed(1)}px`;
     const [l, rr] = f ? (mirror ? [f.right, f.left] : [f.left, f.right]) : ['', '']; if ($('markL').textContent !== l) $('markL').textContent = l; if ($('markR').textContent !== rr) $('markR').textContent = rr;
     const d = view.mode === 'none' ? '' : describe(res); if ($('camStatus').textContent !== d) $('camStatus').textContent = d;
@@ -266,7 +268,7 @@ export function createCameraMode({ renderer, scene, rig, viewport, video, simCam
       renderer.setViewport(r.x, Ch - r.y - r.h, r.w, r.h); renderer.setScissor(a.x, Ch - a.y - a.h, a.w, a.h);
       renderer.render(scene, persp);
     }
-    if (rects.view3D && !['hand', 'face', 'none'].includes(view.framing)) {
+    if (rects.view3D && !['hand', 'face', 'arm', 'leg', 'none'].includes(view.framing)) {
       const r = rects.view3D; modelRoot(); simCamera.aspect = r.w / r.h; simCamera.updateProjectionMatrix();
       renderer.setViewport(r.x, Ch - r.y - r.h, r.w, r.h); renderer.setScissor(r.x, Ch - r.y - r.h, r.w, r.h);
       renderer.render(scene, simCamera);
@@ -331,6 +333,8 @@ export function createCameraMode({ renderer, scene, rig, viewport, video, simCam
       simCamera.aspect = viewport.clientWidth / viewport.clientHeight; simCamera.updateProjectionMatrix();
     },
     render, invalidate() { dirty = true; },
+    /** last tracking result (tests, debugging) */
+    get last() { return last; },
     /** camera + screen rectangle for tapping a bone (on the picture, or in the 3D view beside it) */
     pickCamera(e) {
       const vb = viewport.getBoundingClientRect(), x = e.clientX - vb.left, y = e.clientY - vb.top; const on = (r) => r && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
