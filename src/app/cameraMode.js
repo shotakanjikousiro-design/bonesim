@@ -27,7 +27,7 @@ export function createCameraMode({ renderer, scene, rig, viewport, video, simCam
   const introCam = new THREE.PerspectiveCamera(24, 1, 0.1, 50);
   const overlay = createOverlay({ rig });
   const demoCanvas = $('demo2d'), frameCanvas = $('camFrame'), shadeCanvas = $('shade'), field = $('field');
-  const BUILD = '2026-12-31.2'; // shown in the settings: tells which version a device is really running
+  const BUILD = '2026-12-31.3'; // shown in the settings: tells which version a device is really running
   const prefs = { mix: 70, part: 'auto', ...load(UI_KEY) }; prefs.part = 'auto'; // a part chosen yesterday would puzzle today
 
   let view = { mode: 'none' }, last = null, lastGood = -1e9, lostSince = 0;
@@ -330,6 +330,11 @@ export function createCameraMode({ renderer, scene, rig, viewport, video, simCam
     $('reviewImg').src = url; $('reviewSave').href = url; $('reviewSave').download = name;
     const file = new File([blob], name, { type: 'image/png' }); const canShare = !!navigator.canShare?.({ files: [file] });
     $('reviewShare').hidden = !canShare; $('reviewShare').onclick = () => navigator.share({ files: [file] }).catch(() => {});
+    // the picture without bones: what went wrong can only be judged (and learned from) with the original
+    const o = document.createElement('canvas'); o.width = W; o.height = H; o.getContext('2d').drawImage(demo ? demoCanvas : frameCanvas, 0, 0, W, H); const plain = await new Promise((res) => o.toBlob(res, 'image/jpeg', 0.93));
+    $('reviewPlain').hidden = !plain; if (plain) { const f2 = new File([plain], name.replace('.png', '_original.jpg'), { type: 'image/jpeg' }); $('reviewPlain').onclick = () => {
+      if (navigator.canShare?.({ files: [f2] })) { navigator.share({ files: [f2] }).catch(() => {}); return; }
+      const a = document.createElement('a'); a.href = URL.createObjectURL(plain); a.download = f2.name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }; }
     $('review').showModal();
   }
 

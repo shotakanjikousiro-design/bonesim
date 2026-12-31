@@ -255,7 +255,7 @@ export async function createTracker({ video, onResult, options = {} }) {
   }
 
   // ---------- an arm or a leg on its own ----------
-  let back = null, limbNo = 0, bodySeen = null, sideAt = -1e9, askAt = -1e9, handAt = -1e9;
+  let back = null, limbNo = 0, looks = 0, bodySeen = null, sideAt = -1e9, askAt = -1e9, handAt = -1e9;
   /** the hand model on a close-up of each arm's hand */
   let handTrouble = 0, poseTrouble = 0;
   /** the body model on one picture; its trouble must not stop the limb either */
@@ -277,7 +277,8 @@ export async function createTracker({ video, onResult, options = {} }) {
     // close-up pass on the tracked limb; every few frames, and while searching, the whole picture
     const own = limbT.tracks.filter((T) => T.type === scene);
     const region = own.length === 1 && limbNo++ % 5 !== 0 ? limbRegion(own[0], W, H) : null;
-    const r = await net.detect(back, W, H, region); if (mine !== epoch || !running) return; if (!r) return;
+    const r = await net.detect(back, W, H, region, !own.length && looks++ % 2 === 1); // while searching: every other look mirrored
+    if (mine !== epoch || !running) return; if (!r) return;
     if (r.full) { parts = r; netAt = ts; } // a doubtful arm: does the hand model see its hand?
     const arm = scene === 'none' && o.part === 'auto' && o.hands && hand ? r.limbs.find((L) => L.type === 'arm' && L.score > 0.28 && L.pts.wrist && !L.pts.wrist.inferred) : null;
     if (arm && ts - handAt > 300 && armHands(back, tick(), [{ px: arm.pts, scale: limbScale(arm) }], W, H).some((h) => verifyHand(h.landmarks, r, W / H, 0.18))) handAt = ts;

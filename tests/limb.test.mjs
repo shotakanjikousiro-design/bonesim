@@ -87,7 +87,10 @@ const footOnly = maps(64, 40, [['ankle', 20, 30], ['heel', 18, 34], ['toe', 27, 
 // ---------------- 4. what is in the picture ----------------
 {
   const norm = (d, h, w) => ({ ...d, peaks: Object.fromEntries(Object.entries(d.peaks).map(([k, v]) => [k, v.map((p) => ({ x: p.x / w, y: p.y / h, s: p.s }))])) });
-  const foot = norm(decode(footOnly, 64, 40), 64, 40); const D = createSceneDecider(); D.update({ parts: foot, body: null }); check('foot alone → 脚', D.update({ parts: foot, body: null }) === 'leg', D.current);
+  const foot = norm(decode(footOnly, 64, 40), 64, 40); const D = createSceneDecider(); D.update({ parts: foot, body: null }); check('one look shows nothing yet', D.update({ parts: foot, body: null }) === 'none'); check('foot alone → 脚', D.update({ parts: foot, body: null }) === 'leg', D.current);
+  { const armish = { ...foot, limbs: foot.limbs.map((l) => ({ ...l, type: 'arm' })) }; const M = createSceneDecider(); let bad = 0; for (let i = 0; i < 16; i++) if (M.update({ parts: i % 2 ? armish : foot, body: null }) === 'arm') bad++; check('looks that contradict each other never bring up an arm on a foot', bad === 0, M.current);
+    const K = createSceneDecider(); for (let i = 0; i < 6; i++) K.update({ parts: foot, body: null }); bad = 0; for (let i = 0; i < 4; i++) if (K.update({ parts: armish, body: null }) !== 'leg') bad++; check('a few wrong looks do not change a leg into an arm', bad === 0, K.current);
+    const arm = { ...armish, evidence: { ...foot.evidence, wrist: 0.7, hand: 0.6, elbow: 0.6, ankle: 0, heel: 0, toe: 0, fa: 0.1, sh: 0, ft: 0 }, limbs: foot.limbs.slice(0, 1).map((l) => ({ ...l, type: 'arm', score: 0.7 })) }; let k = 0; while (k < 30 && K.update({ parts: arm, body: null }) !== 'arm') k++; check('a real arm takes over within about a second', k < 12, k + ' looks'); }
   // the hand model claims a hand on that foot
   const claim = Array.from({ length: 21 }, () => ({ x: 0.55, y: 0.35 })); claim[0] = { x: 0.5, y: 0.48 }; claim[9] = { x: 0.6, y: 0.33 }; check('a "hand" on a foot is rejected', !verifyHand(claim, foot, 40 / 64));
   // the body model claims a whole person on that foot
@@ -95,8 +98,8 @@ const footOnly = maps(64, 40, [['ankle', 20, 30], ['heel', 18, 34], ['toe', 27, 
   const person = norm(decode(maps(64, 40, [['head', 20, 8], ['shoulder', 13, 16], ['shoulder', 27, 16], ['hip', 15, 34], ['hip', 25, 34], ['knee', 15, 46], ['knee', 25, 46]], [['tr', 20, 16, 20, 34], ['th', 15, 34, 15, 46], ['th', 25, 34, 25, 46]]), 64, 40), 64, 40);
   const lp = Array.from({ length: 33 }, () => ({ x: 0.5, y: 2, visibility: 0 })); const put = (i, x, y) => { lp[i] = { x: x / 40, y: y / 64, visibility: 0.95 }; }; [[0, 20, 9], [2, 21, 8], [5, 19, 8], [7, 22, 8], [8, 18, 8], [11, 27, 16], [12, 13, 16], [23, 25, 34], [24, 15, 34], [25, 25, 46], [26, 15, 46]].forEach((a) => put(...a));
   const body = verifyBody(lp, person, 40 / 64); check('a real person is confirmed', body.ratio > 0.95 && body.head === true, body.ratio.toFixed(2)); const E = createSceneDecider(); E.update({ parts: person, body }); check('person → 全身', E.update({ parts: person, body }) === 'body', E.current);
-  const no = { ratio: 0, claimed: 8, joints: {} }; for (let i = 0; i < 2; i++) E.update({ parts: foot, body: no }); check('one or two odd frames do not switch the scene', E.current === 'body'); E.update({ parts: foot, body: no }); check('then it does', E.current === 'leg');
-  { const G = createSceneDecider(); for (let i = 0; i < 2; i++) G.update({ parts: person, body }); G.update({ parts: foot, body: null }); check('body tracker finds nobody and a leg is there → at once', G.current === 'leg'); }
+  const no = { ratio: 0, claimed: 8, joints: {} }; E.update({ parts: foot, body: no }); check('an odd frame does not switch the scene', E.current === 'body'); for (let i = 0; i < 5; i++) E.update({ parts: foot, body: no }); check('then it does', E.current === 'leg', E.current);
+  { const G = createSceneDecider(); for (let i = 0; i < 2; i++) G.update({ parts: person, body }); for (let i = 0; i < 3; i++) G.update({ parts: foot, body: null }); check('body tracker finds nobody and a leg is there → quickly', G.current === 'leg', G.current); }
   check('a part chosen by the user always wins', E.update({ parts: person, body }, 'arm') === 'arm');
 }
 console.log(fails ? `\n${fails} FAILED` : '\nALL PASS'); process.exit(fails ? 1 : 0);

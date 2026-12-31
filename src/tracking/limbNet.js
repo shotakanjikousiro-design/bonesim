@@ -30,19 +30,20 @@ async function startNet({ onStatus } = {}) {
   /**
    * @param src canvas / video with the frame (W × H px)
    * @param region {x, y, w, h} in frame px (default: everything); may reach beyond the frame
+   * @param mirror look at the mirrored picture (results are mirrored back): a second opinion
    */
-  async function detect(src, W, H, region = null) {
+  async function detect(src, W, H, region = null, mirror = false) {
     if (waiting || dead) return null;
     const r = region ?? { x: 0, y: 0, w: W, h: H }; const a = r.w / r.h;
     const [w, h] = SIZES.reduce((b, s) => (Math.abs(Math.log(s[0] / s[1] / a)) < Math.abs(Math.log(b[0] / b[1] / a)) ? s : b));
     const k = Math.min(w / r.w, h / r.h), dx = (w - r.w * k) / 2, dy = (h - r.h * k) / 2;
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-    g.fillStyle = '#727272'; g.fillRect(0, 0, w, h); g.drawImage(src, 0, 0, W, H, dx - r.x * k, dy - r.y * k, W * k, H * k);
+    g.fillStyle = '#727272'; g.setTransform(1, 0, 0, 1, 0, 0); g.fillRect(0, 0, w, h); if (mirror) g.setTransform(-1, 0, 0, 1, w, 0); g.drawImage(src, 0, 0, W, H, dx - r.x * k, dy - r.y * k, W * k, H * k);
     const pixels = g.getImageData(0, 0, w, h).data.buffer; const id = ++seq;
     const res = await new Promise((ok) => { waiting = ok; worker.postMessage({ type: 'run', id, w, h, pixels }, [pixels]); });
     if (!res) return null; ms = ms ? ms + (res.ms - ms) * 0.2 : res.ms;
-    const X = (x) => (x * CELL - dx) / k + r.x, Y = (y) => (y * CELL - dy) / k + r.y;
-    for (const L of res.limbs) { for (const p of Object.values(L.pts)) { p.x = X(p.x); p.y = Y(p.y); } L.extent = L.extent * CELL / k; }
+    const X = (x) => ((mirror ? w - x * CELL : x * CELL) - dx) / k + r.x, Y = (y) => (y * CELL - dy) / k + r.y;
+    for (const L of res.limbs) { for (const p of Object.values(L.pts)) { p.x = X(p.x); p.y = Y(p.y); } L.extent = L.extent * CELL / k; if (mirror) L.left = 1 - L.left; }
     const peaks = {}; for (const [n, ps] of Object.entries(res.peaks)) peaks[n] = ps.map((p) => ({ x: X(p.x) / W, y: Y(p.y) / H, s: p.s }));
     return { limbs: res.limbs, evidence: res.evidence, peaks, full: !region, region, ms: res.ms, at: performance.now() };
   }

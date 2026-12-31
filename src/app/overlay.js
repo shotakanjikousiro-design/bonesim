@@ -29,8 +29,8 @@ const smooth = (v, a, b) => { const t = clamp((v - a) / (b - a), 0, 1); return t
 export function createOverlay({ rig }) {
   const anchor = createImageAnchor(rig), placer = createLimbPlacer({ rig, anchor });
   const ALL = rig.order.map((q) => q.id);
-  let seen, vis, shown, lastT, dims, depthF, depthKind;
-  function reset() { seen = new Float64Array(33); vis = new Float64Array(33); shown = {}; lastT = undefined; depthF = new OneEuroFilter({ minCutoff: 0.8, beta: 6, dCutoff: 1 }); depthKind = null; }
+  let agree, trunk, seen, vis, shown, lastT, dims, depthF, depthKind;
+  function reset() { agree = new Float64Array(33).fill(1); trunk = 1; seen = new Float64Array(33); vis = new Float64Array(33); shown = {}; lastT = undefined; depthF = new OneEuroFilter({ minCutoff: 0.8, beta: 6, dCutoff: 1 }); depthKind = null; }
   reset();
 
   /** bone lengths: rescale only for a change you could see (> 1.5 % in any segment) */
@@ -78,8 +78,10 @@ export function createOverlay({ rig }) {
       seen[i] += (v - seen[i]) * (1 - Math.exp(-dt / (v > seen[i] ? 0.05 : 0.1)));
       vis[i] += ((l ? Math.min(l.visibility ?? 1, l.presence ?? 1) : 0) - vis[i]) * (1 - Math.exp(-dt / 0.15));
     }
-    const veto = res.verified && res.verified.ratio < 0.85 ? res.verified.joints : null; // joints the part model does not find
-    if (veto) for (const [i, c] of Object.entries(veto)) if (c < 0.1) seen[i] *= Math.exp(-dt / 0.12);
+    // a body part is drawn only where the part model finds it too (averaged over ≈ 0.7 s: a single miss does not matter)
+    const V = res.verified; const calm = 1 - Math.exp(-dt / 0.7);
+    for (let i = 0; i < 33; i++) { const c = V?.joints?.[i]; agree[i] += ((c === undefined ? 1 : c > 0.08 ? 1 : 0) - agree[i]) * calm; if (agree[i] < 0.45) seen[i] = Math.min(seen[i], 0.2); }
+    trunk += ((!V || V.trunk ? 1 : 0) - trunk) * calm;
     const framing = res.framing || 'none';
     const hands = (res.hands || []).filter((h) => h.cameraPoints);
     const handOnly = framing === 'hand' || (!res.pose && !res.head && hands.length > 0);
@@ -143,7 +145,7 @@ export function createOverlay({ rig }) {
 
     // ---------- 5. what is in the picture ----------
     const hidden = []; const hide = (ids, x) => { for (const b of ids) hidden.push(x ? `${b}_${x}` : b); };
-    const bodyOn = latch('body', anchored && !handOnly ? Math.max(w(11), w(12)) : 0);
+    const bodyOn = trunk > 0.4 && latch('body', anchored && !handOnly ? Math.max(w(11), w(12)) : 0);
     const pelvisOn = anchored && latch('pelvis', hips ? 1 : bodyOn ? Math.max(w(23), w(24)) : 0);
     const headOn = !handOnly && (!!head || (bodyOn && w(0) > 0.3));
     if (!headOn) hide(['skull', 'C1', 'C2', 'C3', 'C4']);
