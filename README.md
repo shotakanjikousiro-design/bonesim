@@ -41,7 +41,7 @@
 5. 「設定」：動画ファイル・デモの再生、左右反転、3D模型の並列表示、認識モデル、体格の測定など。
 
 ### 骨を映像に合わせるしくみ
-0. 「何の部位が映っているか」を、このアプリ用に学習した部位モデル（`models/limbnet.onnx`）で判定します。腕だけ・脚だけのときは部位モデルの関節の点に骨を直接合わせます。体が映っているときは次の手順に進み、MediaPipe が答えた関節のうち部位モデルが確認できないものは薄くするか表示しません（`src/tracking/scene.js`）。
+0. 「何の部位が映っているか」を、このアプリ用に学習した2つの部位モデル（`models/limbnet.onnx` が腕・脚・足、`models/limbnet_person.onnx` が手・全身）で判定します。腕だけ・脚だけのときは部位モデルの関節の点に骨を直接合わせます。体が映っているときは次の手順に進み、MediaPipe が答えた関節のうち部位モデルが確認できないものは薄くするか表示しません（`src/tracking/scene.js`）。
 1. MediaPipe で体・手・顔の点を検出します。全身が映っていて手や顔が小さいときは、手首と頭のまわりを拡大してから認識します（`src/tracking/roi.js`）。
 2. 点から関節の角度を求め、骨格モデルをその姿勢にします。
 3. 肩・肘・手首・股・膝・足首・足先・頭・指を、映像で見えている位置に1つずつ合わせます。骨の長さはほぼ保ち、奥行きと骨のねじれは2の結果を使います（`src/rig/imageAnchor.js`、`src/app/overlay.js`）。
@@ -53,11 +53,11 @@
 
 腕だけ・脚だけの写真（学習に使っていないもの）をアプリに見せて、「自動」で何と判定したかを数えました。
 
-| 写真 | 部位モデルなし（以前） | 部位モデルあり |
+| 写真 | 部位モデルなし（以前） | 今の版 |
 |---|---|---|
-| 脚だけ 24枚 | 正しい 0、別の部位 13、認識なし 11 | 正しい 17、別の部位 3、認識なし 4 |
-| 腕だけ 24枚 | 手だけ 11、上半身や顔 7、認識なし 6 | 正しい 21、別の部位 1、認識なし 2 |
-| 素足のアップ（おもに足裏）24枚 | 正しい 0、手や顔 8、認識なし 16 | 正しい 7、別の部位 0、認識なし 17 |
+| 脚だけ 24枚 | 正しい 0、別の部位 13、認識なし 11 | 正しい 21、別の部位 1、認識なし 2 |
+| 腕だけ 24枚 | 手だけ 11、上半身や顔 7、認識なし 6 | 正しい 23、別の部位 0、認識なし 1 |
+| 素足のアップ（おもに足裏）24枚 | 正しい 0、手や顔 8、認識なし 16 | 正しい 11、別の部位 0、認識なし 13 |
 
 判定の基準値を決めるときにもこれらの写真を見ているので、初めての場面ではこれより少し下がる可能性があります。
 
@@ -90,7 +90,7 @@ src/tracking/limbDecode.js, limbTrack.js 部位モデルの出力 → 関節・�
 src/tracking/scene.js       何が映っているかの判定、体・手の誤検出の除外
 src/tracking/               カメラ → 姿勢推定（MediaPipe）→ Pose、位置合わせ（closeup.js：映り方の判定・顔/手のアップ、roi.js：小さい手・顔の拡大認識、noTelemetry.js：利用統計送信の遮断）
 assets/skeleton.glb, rig.json   骨モデルと関節中心・軸（BodyParts3D 由来）
-models/limbnet.onnx         部位モデル（作り方は models/README.md）
+models/limbnet*.onnx        部位モデル（作り方は models/README.md）
 vendor/three, vendor/mediapipe, vendor/onnxruntime  ライブラリ（同梱）
 tests/                      node テスト（rig / conventions / tracking / closeup / anchor / limb）、アセット検査、ブラウザのスモークテスト、写真での実モデル確認（closeup_photo.py）
 docs/                       レビュー（REVIEW.md）・アセット確認画像、docs/screenshots/ にスモークテストの画面
@@ -128,6 +128,6 @@ tracking-debug.html         追跡のデバッグ画面（開発者向け）
 - three.js（MIT License）— `vendor/three/LICENSE`
 - MediaPipe Tasks Vision とモデル（Apache License 2.0）— `vendor/mediapipe/`
 - ONNX Runtime Web 1.18.0（MIT License）— `vendor/onnxruntime/LICENSE`。1.19 以降はスレッド版しかなく、iPhone では起動時に「RangeError: Out of memory」で止まるため、この版に固定しています
-- 部位モデル `models/limbnet.onnx`：学習に使った画像とモデルは `models/README.md` に記載
+- 部位モデル `models/limbnet.onnx`、`models/limbnet_person.onnx`：学習に使った画像とモデルは `models/README.md` に記載
 - 関節可動域：日本整形外科学会・日本リハビリテーション医学会「関節可動域表示ならびに測定法」
 - 運動学の参考文献：Inman VT et al. 1944; Poppen & Walker 1976; Ludewig PM et al. 2009; Hallén & Lindahl 1966; Sarrafian 1977; White & Panjabi 1990 など（各関数のコメント参照）。

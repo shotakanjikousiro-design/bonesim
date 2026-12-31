@@ -255,7 +255,13 @@ export async function createTracker({ video, onResult, options = {} }) {
   }
 
   // ---------- an arm or a leg on its own ----------
-  let back = null, limbNo = 0, looks = 0, bodySeen = null, sideAt = -1e9, askAt = -1e9, handAt = -1e9;
+  const SEARCH = [{}, { who: 'person' }, { far: true }, { mirror: true }, { who: 'person', mirror: true }, { mirror: true, far: true }];
+  let back = null, limbNo = 0, looks = 0, far = false, people = null, bodyLooks = 0, pairAt = -1e9, bodyYes = 0, bodySeen = null, sideAt = -1e9, askAt = -1e9, handAt = -1e9;
+  /** is there a hand where the hand model says so? what both part models see there counts, a foot too */
+  function handSeen(h, r, min, aspect) {
+    const L = [r, people && performance.now() - people.at < 1500 && people !== r ? people : null].filter(Boolean); const peaks = {}; for (const q of L) for (const [k, v] of Object.entries(q.peaks)) (peaks[k] ||= []).push(...v);
+    return verifyHand(h.landmarks, { peaks }, aspect, min);
+  }
   /** the hand model on a close-up of each arm's hand */
   let handTrouble = 0, poseTrouble = 0;
   /** the body model on one picture; its trouble must not stop the limb either */
@@ -277,23 +283,33 @@ export async function createTracker({ video, onResult, options = {} }) {
     // close-up pass on the tracked limb; every few frames, and while searching, the whole picture
     const own = limbT.tracks.filter((T) => T.type === scene);
     const region = own.length === 1 && limbNo++ % 5 !== 0 ? limbRegion(own[0], W, H) : null;
-    const r = await net.detect(back, W, H, region, !own.length && looks++ % 2 === 1); // while searching: every other look mirrored
+    // while searching: both models in turn, the picture as it is, mirrored and from farther away;
+    // once a limb is followed, only the limb model, from the distance the limb was found from
+    const look = own.length ? { far } : SEARCH[looks++ % SEARCH.length];
+    const r = await net.detect(back, W, H, region, look);
     if (mine !== epoch || !running) return; if (!r) return;
-    if (r.full) { parts = r; netAt = ts; } // a doubtful arm: does the hand model see its hand?
+    if (r.full) { netAt = ts; if (r.who === 'person') parts = people = r; else { const hit = r.limbs.some((L) => L.type === scene && L.score > 0.26); far = hit ? r.far : own.length ? !far : far; } }
+    // a doubtful arm: does the hand model see its hand?
     const arm = scene === 'none' && o.part === 'auto' && o.hands && hand ? r.limbs.find((L) => L.type === 'arm' && L.score > 0.28 && L.pts.wrist && !L.pts.wrist.inferred) : null;
-    if (arm && ts - handAt > 300 && armHands(back, tick(), [{ px: arm.pts, scale: limbScale(arm) }], W, H).some((h) => verifyHand(h.landmarks, r, W / H, 0.18))) handAt = ts;
+    if (arm && ts - handAt > 300 && armHands(back, tick(), [{ px: arm.pts, scale: limbScale(arm) }], W, H).some((h) => handSeen(h, r, 0.18, W / H))) handAt = ts;
     decider.update({ parts: r, body: null, close: !r.full, hand: ts - handAt < 1500 }, o.part);
-    // is there a whole person after all? ask the body model now and then, and check its answer close up
-    if (o.part === 'auto' && (r.full || scene === 'none') && ts - askAt > (scene === 'none' ? 350 : 1200) && (scene === 'none' || personEvidence(r.evidence) >= 1)) {
-      askAt = ts; const lm = askPose(back);
-      if (lm) { const q = await net.detect(back, W, H, bodyRegion(lm, W, H)); if (mine !== epoch || !running) return; if (q) { const body = verifyBody(lm, q, W / H); if (body.ratio >= 0.5) { q.body = body; for (let i = 0; i < 2; i++) decider.update({ parts: q, body }, o.part); parts = q; } } }
+    // is there a whole person after all? ask the person model and the body model now and then, and check the answer close up
+    if (o.part === 'auto' && (r.full || scene === 'none') && ts - askAt > (scene === 'none' ? 350 : 1200)) {
+      askAt = ts; let some = scene === 'none';
+      if (!some) { const q = await net.detect(back, W, H, null, { who: 'person' }); if (mine !== epoch || !running) return; if (q) { people = q; decider.update({ parts: q, body: null, hand: ts - handAt < 1500 }, o.part); some = personEvidence(q.evidence) >= 1; } }
+      const lm = some ? askPose(back) : null;
+      if (lm) { const q = await net.detect(back, W, H, bodyRegion(lm, W, H), { who: 'person' }); if (mine !== epoch || !running) return; if (q) { const body = verifyBody(lm, q, W / H); if (body.ratio < 0.5) bodyYes = 0; else if (scene !== 'none' && ++bodyYes < 2) askAt = ts - 800; // a limb is being shown: ask once more before changing over
+        else { bodyYes = 0; q.body = body; for (let i = 0; i < 2; i++) decider.update({ parts: q, body }, o.part); parts = q; } } }
     }
     let want = scene === 'none' ? [] : r.limbs.filter((L) => L.type === scene && L.score > (o.part === 'auto' ? 0.26 : 0.2) && !(region && L.extent < 0.12 * region.w)).slice(0, region ? 1 : 2);
-    if (want.length > 1) { const [A, B] = want, q = limbScale(A) / Math.max(1e-6, limbScale(B)); if (B.score < Math.max(0.4, 0.75 * A.score) || q > 2 || q < 0.5) want = [A]; } // a second limb has to be as clear, and about as large
-    limbT.update(want, ts); const tracks = limbT.tracks.filter((T) => T.type === scene && T.rank < 2 && (T.hits > 1 || o.part !== 'auto')).sort((a, b) => a.rank - b.rank);
+    if (want.length > 1) { const [A, B] = want, q = limbScale(A) / Math.max(1e-6, limbScale(B)); const weak = Object.values(B.pts).filter((p) => !p.inferred && p.s > 0.32).length < 2; if (weak || B.score < Math.max(0.4, 0.75 * A.score) || q > 2 || q < 0.5) want = [A]; } // a second limb has to be as clear, and about as large
+    if (want.length > 1) pairAt = ts;
+    limbT.update(want, ts); let tracks = limbT.tracks.filter((T) => T.type === scene && T.rank < 2 && (T.hits > 1 || o.part !== 'auto')).sort((a, b) => a.rank - b.rank);
+    // two limbs only if both were seen in one look: otherwise the second is the same limb, read differently a moment ago
+    if (tracks.length > 1 && ts - pairAt > 700) tracks = [tracks.reduce((a, b) => (b.t > a.t || (b.t === a.t && b.hits > a.hits) ? b : a))];
     let hands = null;
     if (scene === 'arm' && o.hands && hand && tracks.length) {
-      hands = armHands(back, tick(), tracks, W, H).filter((h) => o.part === 'arm' || !r.full || verifyHand(h.landmarks, r, W / H, 0.18)); if (hands.length) handAt = ts;
+      hands = armHands(back, tick(), tracks, W, H).filter((h) => o.part === 'arm' || !r.full || handSeen(h, r, 0.18, W / H)); if (hands.length) handAt = ts;
       for (const h of hands || []) { // the hand model tells left from right better than the look of an arm does
         const near = tracks.filter((T) => T.px.wrist).sort((x, y) => Math.hypot(x.px.wrist.x - h.landmarks[0].x * W, x.px.wrist.y - h.landmarks[0].y * H) - Math.hypot(y.px.wrist.x - h.landmarks[0].x * W, y.px.wrist.y - h.landmarks[0].y * H))[0];
         const c = h.handedness?.[0]; if (near && c?.score > 0.8) limbT.vote(near, c.categoryName === 'Left' ? 'left' : 'right', 0.15);
@@ -343,9 +359,11 @@ export async function createTracker({ video, onResult, options = {} }) {
         watchSpeed(performance.now() - t0);
       }
       // look again a few times per second whether this is still what is in the picture
-      if (net?.ok && !net.busy && ts - netAt > (o.part !== 'auto' ? 700 : scene === 'body' && parts?.body?.ratio > 0.6 ? 500 : 250)) {
+      if (net?.ok && !net.busy && ts - netAt > (o.part !== 'auto' ? 700 : scene === 'body' && parts?.body?.ratio > 0.6 ? 500 : 170)) {
         netAt = ts; const mine = epoch, at = lm;
-        net.detect(src, W, H, bodyRegion(at, W, H)).then((r) => { if (!r || mine !== epoch) return; parts = r; if (scene === 'body') { parts.body = verifyBody(at, r, W / H); if (at && parts.body.ratio > 0.7) bodySeen = { lm: at, ts: performance.now() }; } decider.update({ parts: r, body: at ? parts.body : null }, o.part); });
+// not sure (any more)? then every other look asks for a single arm or leg
+        const who = o.part !== 'auto' || (at && scene === 'body' && parts?.body?.ratio > 0.6) || bodyLooks++ % 2 === 0 ? 'person' : 'limb';
+        net.detect(src, W, H, who === 'person' ? bodyRegion(at, W, H) : null, { who }).then((r) => { if (!r || mine !== epoch) return; if (who === 'limb') { decider.update({ parts: r, note: true }, o.part); return; } parts = r; if (scene === 'body') { parts.body = verifyBody(at, r, W / H); if (at && parts.body.ratio > 0.7) bodySeen = { lm: at, ts: performance.now() }; } decider.update({ parts: r, body: at ? parts.body : null }, o.part); });
       }
       const auto = o.part === 'auto' && parts && ts - (parts.at ?? 0) < FRESH_MS;
       const split = stagger && wantHand && wantFace; // alternate hands / face

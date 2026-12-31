@@ -59,51 +59,71 @@ export const personEvidence = (e) => (e.head > 0.35 ? 1 : 0) + (e.shoulder > 0.3
  *   part: chosen by the user ('auto' | 'body' | 'arm' | 'leg' | 'hand' | 'face')
  *   hand: the hand model has just found a hand on the limb
  *   close: `parts` shows only the surroundings of the tracked limb
+ *   note: only remember this look, decide with the next one
+ *   parts.who: 'limb' | 'person' = the model that was asked (limbNet.js); missing = one model for both
  *   → 'body' | 'arm' | 'leg' | 'hand' | 'face' | 'none'
  */
 export function createSceneDecider() {
-  let cur = 'none', cand = null, n = 0, H = [], empty = 0; // H: the last looks, newest last
+  let cur = 'none', cand = null, n = 0, H = [], P = [], empty = 0; // the last looks, newest last: H by the limb model, P by the person model
   const best = (L, t) => Math.max(0, ...(L || []).filter((l) => l.type === t).map((l) => l.score));
   const mean = (L, f) => (L.length ? L.reduce((a, h) => a + f(h), 0) / L.length : 0);
   // One look is often wrong: when the phone shakes a little, the same foot is "leg 0.42, arm 0.25" now and "leg 0.31, arm 0.51"
-  // three looks later. So looks are collected and the balance of the last ten decides, not the majority of the last few.
+  // three looks later. So looks are collected and the balance of the last dozen decides, not the majority of the last few.
   function remember(parts) {
-    const h = { arm: best(parts.limbs, 'arm'), leg: best(parts.limbs, 'leg'), e: parts.evidence }; empty = Math.max(h.arm, h.leg) < 0.15 ? empty + 1 : 0;
-    if (empty > 3) H = H.slice(-3); H.push(h); if (H.length > 10) H.shift();
+    const h = { arm: best(parts.limbs, 'arm'), leg: best(parts.limbs, 'leg'), e: parts.evidence, far: !!parts.far };
+    if (parts.who !== 'limb') { P.push(h); if (P.length > 4) P.shift(); } if (parts.who === 'person') return; empty = Math.max(h.arm, h.leg) < 0.15 ? empty + 1 : 0;
+    if (empty > 5) H = H.slice(-5); H.push(h); if (H.length > 12) H.shift();
+  }
+  /** what the looks from one distance say */
+  function seen(L) {
+    const e = (j) => mean(L, (h) => h.e[j] || 0), arm = mean(L, (h) => h.arm), late = L.slice(-3);
+    return { n: L.length, arm, leg: mean(L, (h) => h.leg), sure: arm + 0.6 * (e('wrist') + e('hand')), armArea: 0.01 + e('fa') + e('ua') + e('hd'), legArea: 0.01 + e('sh') + e('ft'), late: Math.max(mean(late, (h) => h.arm), mean(late, (h) => h.leg)) };
   }
   /** arm or leg? 'arm' | 'leg' | null = not sure */
   function limbNow(hand) {
-    const k = H.length, arm = mean(H, (h) => h.arm), leg = mean(H, (h) => h.leg), late = H.slice(-4), e = (j) => mean(H, (h) => h.e[j] || 0);
-    if (Math.max(mean(late, (h) => h.arm), mean(late, (h) => h.leg)) < 0.2) return null;
+    // a limb that fills the picture is often recognised only from farther away, a small one only close up: the better view counts
+    // – unless the close view has seen skin of the other kind: then the far view has nothing to say
+    const near = seen(H.filter((h) => !h.far)), far = seen(H.filter((h) => h.far)); if (near.n || (cur !== 'arm' && cur !== 'leg')) { if (near.legArea < 1.1 * near.armArea) far.leg = 0; if (near.armArea < 0.6 * near.legArea) far.arm = 0; }
+    const V = [near, far].filter((v) => v.n >= 2 && v.late >= 0.2 && Math.max(v.arm, v.leg) > 0); if (!V.length) return null;
+    const k = H.length, A = V.reduce((a, v) => (v.arm > a.arm ? v : a)), arm = A.arm, leg = Math.max(...V.map((v) => v.leg));
     // Feet are taken for arms far more often than arms for legs; such a "hand" has hardly any wrist or knuckles.
-    const sure = arm + 0.6 * (e('wrist') + e('hand')), armOk = arm > (hand ? 0.3 : 0.35) && sure > (hand ? 0.56 : cur === 'arm' ? 0.64 : 0.7);
+    const armOk = arm > (hand ? 0.3 : 0.35) && A.sure > (hand ? 0.56 : cur === 'arm' ? 0.58 : 0.64);
     // On real arms hardly anything looks like a leg; on feet that pass for an arm for a moment the leg never quite goes away.
     const clear = armOk && arm > (hand ? leg : 2 * leg + (cur === 'arm' ? 0 : 0.1)); // fingers found by the hand model settle it
     if (cur === 'leg') return clear && k >= 8 ? 'arm' : leg > 0.18 ? 'leg' : clear ? 'arm' : null;
+    const pArm = mean(P, (h) => h.arm); if (pArm > 0.3 && pArm > mean(P, (h) => h.leg) + 0.1 && arm > 0.1) return clear ? 'arm' : null; // the person model is sure of an arm and the limb model sees some of it
     if (leg > 0.25 && leg > arm + (cur === 'arm' ? 0.02 : Math.max(0, 0.08 - 0.01 * k))) return 'leg';
     return clear ? 'arm' : null;
   }
+  /** a hand that fills the picture without a forearm is shown by the hand model alone */
+  function handAlone(e) {
+    const m = (k) => mean(H, (h) => h.e[k]), was = cur === 'hand' ? 0.6 : 1; // the limb model: large hand areas, and nothing of an arm or a foot
+    if (H.length > 1 && m('hd') > 0.1 * was && m('fa') + m('ua') < 0.02 && m('ft') + m('sh') < 0.01 && mean(H, (h) => h.leg) < 0.15) return true;
+    if (P.length < 2 || Math.max(e.fa, e.ua) > 0.012) return false; const arm = mean(P, (h) => h.arm), leg = mean(P, (h) => h.leg);
+    const foot = mean(H, (h) => Math.max(h.leg > 0.25 ? 1 : 0, (h.e.ft + h.e.sh) / 0.05)); // soles of feet are the usual mistake: the limb model knows them
+    return arm > 0.38 * was && arm + 0.6 * (e.wrist + e.hand) > 0.7 * was && arm > 2 * leg + 0.1 && foot < 0.5;
+  }
   function vote({ parts, body, hand = false, close = false }) {
     const limb = limbNow(hand); if (close) return limb || cur; // a close look at one limb can only tell arm from leg
-    const late = H.slice(-4), e = body ? parts.evidence : Object.fromEntries(Object.keys(parts.evidence).map((k) => [k, mean(late, (h) => h.e[k])])), person = personEvidence(e);
+    const e = body || !P.length ? parts.evidence : Object.fromEntries(Object.keys(parts.evidence).map((k) => [k, mean(P, (h) => h.e[k])])), person = personEvidence(e);
     if (body && body.claimed >= 4 && body.ratio >= (cur === 'body' ? 0.35 : 0.5) && person >= (cur === 'body' ? 0.5 : cur === 'none' ? 1 : 2) && (cur !== 'leg' || e.head > 0.3)) return 'body'; // no going back and forth for a pair of legs
-    if (!body && person >= 2 && (cur !== 'leg' || e.head > 0.3)) return 'body';
-    if (e.head > 0.45 && mean(late, (h) => Math.max(h.arm, h.leg)) < 0.4) return 'face';
-    // a hand that fills the picture without a forearm is shown by the hand model alone
-    return limb === 'arm' ? (Math.max(e.fa, e.ua) > 0.012 ? 'arm' : 'hand') : limb || 'none';
+    if (!body && P.length && person >= 2 && (cur !== 'leg' || e.head > 0.3)) return 'body';
+    if (e.head > 0.45 && mean(H.slice(-4), (h) => Math.max(h.arm, h.leg)) < 0.4) return 'face';
+    if (handAlone(e)) return 'hand';
+    return limb || 'none';
   }
   return {
     update(x, part = 'auto') {
       if (part !== 'auto') { cur = part; cand = null; return cur; }
       if (!x.parts) return cur;
       if (x.close && cur !== 'arm' && cur !== 'leg') return cur;
-      remember(x.parts); if (cur === 'none' && !x.body && H.length < 3) return cur; // look three times before showing anything
+      remember(x.parts); if (x.note || (cur === 'none' && !x.body && H.length + (x.parts.who ? P.length : 0) < 3)) return cur; // look three times before showing anything
       const v = vote(x);
       if (v === cur) { cand = null; n = 0; return cur; }
       if (v === cand) n++; else { cand = v; n = 1; }
-      if (n >= (cur === 'none' ? (x.body ? 2 : 1) : v === 'none' ? 3 : (cur === 'body' && !x.body) || x.close ? 1 : 2)) { cur = v; cand = null; n = 0; }
+      if (n >= (cur === 'none' ? (x.body ? 2 : 1) : v === 'none' ? 3 : x.close ? 1 : cur === 'body' && x.body && x.parts.who ? 3 : cur === 'body' && !x.body && !x.parts.who ? 1 : 2)) { cur = v; cand = null; n = 0; }
       return cur;
     },
-    get current() { return cur; }, reset() { cur = 'none'; cand = null; n = 0; H = []; empty = 0; },
+    get current() { return cur; }, reset() { cur = 'none'; cand = null; n = 0; H = []; P = []; empty = 0; },
   };
 }

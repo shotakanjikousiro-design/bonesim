@@ -1,5 +1,5 @@
 // =====================================================================
-//  limbDecode.js — output maps of the part model (models/limbnet.onnx) → joints, limbs, evidence
+//  limbDecode.js — output maps of the part model (models/limbnet*.onnx) → joints, limbs, evidence
 //
 //  The model was trained on pictures that show only a part of a person (an arm, a leg, a foot …) and
 //  answers per place in the picture: "a knee is here", "this is a forearm", "it points this way".
@@ -51,12 +51,13 @@ function along(map, h, w, a, b, n = 9) { let s = 0; for (let i = 0; i <= n; i++)
 
 /**
  * Where a bone goes when only one of its ends is in the picture: follow the bone map away from the
- * joint `a` to where it stops. @returns {x, y, cut: ends at the picture border} or null
+ * joint `a` to where it stops, but not back along the neighbouring bone (which ends in `other`): knees and
+ * elbows hardly ever close to less than 50° in a picture where one of the bones is cut off. @returns {x, y, cut: ends at the picture border} or null
  */
-function follow(map, h, w, a) {
-  let best = null;
+function follow(map, h, w, a, other = null) {
+  let best = null; const ol = other ? Math.hypot(other.x - a.x, other.y - a.y) : 0;
   for (let k = 0; k < 72; k++) {
-    const dx = Math.cos(k * Math.PI / 36), dy = Math.sin(k * Math.PI / 36); let s = 0, r = 1, last = 0, miss = 0, cut = false;
+    const dx = Math.cos(k * Math.PI / 36), dy = Math.sin(k * Math.PI / 36); if (ol > 1.5 && ((other.x - a.x) * dx + (other.y - a.y) * dy) / ol > 0.64) continue; let s = 0, r = 1, last = 0, miss = 0, cut = false;
     for (; r < Math.max(h, w) * 1.5; r += 0.75) { const x = a.x + dx * r, y = a.y + dy * r; if (x < 0 || y < 0 || x >= w || y >= h) { cut = miss === 0; break; } const v = sample(map, h, w, x, y); if (v > 0.4) { s += v; last = r; miss = 0; } else if (++miss > 3) break; }
     // side balance: the axis of the bone, not a diagonal through it
     let side = 0; for (let q = 1; q <= last; q += 1.5) for (const o of [1, 2, 3]) side += Math.abs(sample(map, h, w, a.x + dx * q - dy * o, a.y + dy * q + dx * o) - sample(map, h, w, a.x + dx * q + dy * o, a.y + dy * q - dx * o));
@@ -123,8 +124,8 @@ export function decode(raw, h, w, { th = 0.1 } = {}) {
 
   // ---- bones that leave the picture ----
   for (const L of limbs) {
-    const [prox, mid] = CHAINS[L.type]; const ext = (b, from, to) => { if (!L.pts[from] || L.pts[to]) return; const e = follow(boneOf(m, BONES.indexOf(b)), h, w, L.pts[from]); if (e) L.pts[to] = { x: e.x, y: e.y, s: 0.3, inferred: true, cut: e.cut }; };
-    ext(mid, ENDS[mid][0], ENDS[mid][1]); ext(mid, ENDS[mid][1], ENDS[mid][0]); ext(prox, ENDS[prox][1], ENDS[prox][0]); if (!L.pts[ENDS[prox][1]]?.inferred) ext(prox, ENDS[prox][0], ENDS[prox][1]);
+    const [prox, mid] = CHAINS[L.type]; const ext = (b, from, to, next) => { if (!L.pts[from] || L.pts[to]) return; const e = follow(boneOf(m, BONES.indexOf(b)), h, w, L.pts[from], L.pts[next]); if (e) L.pts[to] = { x: e.x, y: e.y, s: 0.3, inferred: true, cut: e.cut }; };
+    ext(mid, ENDS[mid][0], ENDS[mid][1], ENDS[prox][0]); ext(mid, ENDS[mid][1], ENDS[mid][0]); ext(prox, ENDS[prox][1], ENDS[prox][0], ENDS[mid][1]); if (!L.pts[ENDS[prox][1]]?.inferred) ext(prox, ENDS[prox][0], ENDS[prox][1]);
     let l = 0, wl = 1e-6; L.z = {}; L.bones = [];
     for (const b of CHAINS[L.type]) { const [A, C] = ENDS[b]; if (!L.pts[A] || !L.pts[C]) continue; const i = boneInfo(m, BONES.indexOf(b), L.pts[A], L.pts[C]); L.z[b] = i.z; L.bones.push(b); l += i.left * i.w; wl += i.w; }
     L.left = L.bones.length ? l / wl : 0.5; L.score = L.q / Math.max(1, L.n); const xs = Object.values(L.pts); L.extent = Math.max(Math.max(...xs.map((p) => p.x)) - Math.min(...xs.map((p) => p.x)), Math.max(...xs.map((p) => p.y)) - Math.min(...xs.map((p) => p.y)));
@@ -140,6 +141,9 @@ function distinct(limbs) {
   const same = (A, B) => {
     const k = sc(A); // two feet / hands cannot be in one place
     for (const j of ['heel', 'toe', 'hand']) { const p = B.pts[j], q = A.pts[j]; if (p && q && Math.hypot(p.x - q.x, p.y - q.y) < 0.05 * k) return true; }
+    // one leg has one foot: a second heel–toe reading at an ankle that already has its foot
+    const an = A.pts.ankle, foot = B.pts.heel && B.pts.toe && !['ankle', 'knee', 'hip'].some((j) => B.pts[j] && !B.pts[j].inferred);
+    if (an && foot && (Math.hypot(an.x - B.pts.heel.x, an.y - B.pts.heel.y) < 0.12 * k || seg(an, B.pts.heel, B.pts.toe) < 0.06 * k)) return true;
     let d = 0, n = 0; for (const b of B.bones) { const p = B.pts[ENDS[b][0]], q = B.pts[ENDS[b][1]]; for (let i = 1; i < 6; i++) { const m = { x: p.x + (q.x - p.x) * i / 6, y: p.y + (q.y - p.y) * i / 6 }; d += Math.min(...A.bones.map((c) => seg(m, A.pts[ENDS[c][0]], A.pts[ENDS[c][1]])), 1e3); n++; } }
     if (n && A.bones.length && d / n < 0.055 * k) return true; // runs along the same limb
     // is every bone of B on the same bone of A?

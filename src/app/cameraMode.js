@@ -27,7 +27,7 @@ export function createCameraMode({ renderer, scene, rig, viewport, video, simCam
   const introCam = new THREE.PerspectiveCamera(24, 1, 0.1, 50);
   const overlay = createOverlay({ rig });
   const demoCanvas = $('demo2d'), frameCanvas = $('camFrame'), shadeCanvas = $('shade'), field = $('field');
-  const BUILD = '2026-12-31.3'; // shown in the settings: tells which version a device is really running
+  const BUILD = '2026-12-31.4'; // shown in the settings: tells which version a device is really running
   const prefs = { mix: 70, part: 'auto', ...load(UI_KEY) }; prefs.part = 'auto'; // a part chosen yesterday would puzzle today
 
   let view = { mode: 'none' }, last = null, lastGood = -1e9, lostSince = 0;
