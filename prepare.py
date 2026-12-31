@@ -20,11 +20,30 @@ MAXP, MAXI, MAXB, SIDE = 3, 10, 6, 320
 
 
 def fetch(url, path, tries=4):
+    """many connections at once: a single one from Colab to the COCO server gives only about 1 MB/s"""
     if os.path.exists(path + '.ok'): return path
+    import urllib.request as U; name = url.split('/')[-1]; P = 8 << 20
+    try:
+        n = int(U.urlopen(U.Request(url, method='HEAD'), timeout=60).headers['Content-Length']); f = os.open(path, os.O_RDWR | os.O_CREAT); os.ftruncate(f, n); done = 0; mark = time.time()
+        def part(a):
+            for i in range(10):
+                try:
+                    with U.urlopen(U.Request(url, headers={'Range': f'bytes={a}-{min(n, a + P) - 1}'}), timeout=60) as r: assert r.status == 206, 'no ranges'; b = r.read()
+                    if len(b) == min(n, a + P) - a: os.pwrite(f, b, a); return len(b)
+                except AssertionError: raise
+                except Exception: time.sleep(1 + i)
+            raise IOError(f'part at {a}')
+        with ThreadPoolExecutor(48) as ex:
+            for k in ex.map(part, range(0, n, P)):
+                done += k
+                if time.time() - mark > 60: mark = time.time(); say(f'  {name}  {done / 1e9:.1f} / {n / 1e9:.1f} GB')
+        os.close(f); assert done == n; open(path + '.ok', 'w').write('ok'); return path
+    except Exception as e: say('並行ダウンロードが使えないので、1本で取得します', name, repr(e)[:120])
+    if os.path.exists(path): os.remove(path)
     for i in range(tries):
-        r = subprocess.run(['curl', '-L', '--fail', '-sS', '--retry', '3', '-C', '-', '-o', path, url]);
+        r = subprocess.run(['curl', '-L', '--fail', '-sS', '--retry', '3', '-C', '-', '-o', path, url])
         if r.returncode in (0, 33): open(path + '.ok', 'w').write('ok'); return path
-        say('ダウンロードをやり直します', url.split('/')[-1], 'code', r.returncode); time.sleep(5)
+        say('ダウンロードをやり直します', name, 'code', r.returncode); time.sleep(5)
     raise SystemExit(f'ダウンロードできませんでした: {url}')
 
 
@@ -163,7 +182,7 @@ def oi_rows(path, mids):
 
 
 def do_oi():
-    if os.path.exists(f'{D}/oi.npz'): return say('Open Images は準備済み')
+    if os.path.exists(f'{D}/oi.npz') and os.path.exists(f'{D}/oival.npz'): return say('Open Images は準備済み')
     say('Open Images の枠の一覧をダウンロードします（約2 GB）'); nm = fetch(OI_NAMES, f'{D}/oi_names.csv'); mids = {}
     for r in csv.reader(open(nm)):
         if len(r) > 1 and r[1] in CLS: mids[r[0]] = CLS[r[1]]
@@ -202,7 +221,7 @@ def do_oi():
         with ThreadPoolExecutor(48) as ex:
             for n2, r in enumerate(ex.map(job, pick)):
                 if r: ok += 1; [st.add(j, **row) for j, row in r]
-                if n2 % 5000 == 4999: say(f'  {n2 + 1} / {len(pick)}（取得できた写真 {ok}）')
+                if n2 % 5000 == 4999: say(f'  {n2 + 1} / {len(pick)}（使えた写真 {ok}）')
         assert ok > .3 * len(pick), 'Open Images の写真をほとんど取得できませんでした'
         st.save()
         if split == 'train' and not A.smoke: os.remove(p)
