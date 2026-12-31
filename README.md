@@ -113,6 +113,7 @@ tracking-debug.html         追跡のデバッグ画面（開発者向け）
 ## 既知の制限
 - 実写の動画で重なり具合は確認していますが、**実際の骨の位置との誤差（X線画像などとの比較）は未検証**です。表示はあくまで推定です。
 - 腕だけ・脚だけの認識は完全ではありません。学習に使っていない写真で試した結果は「骨を映像に合わせるしくみ」の表のとおりです。足裏のアップは特に苦手で、多くは「認識なし」になります。
+- 位置の精度は部位で違います。実写の腕・脚を動かした映像では、関節の点のずれは腕で約2〜3 cm、膝・足首で約5〜6 cm、つま先で約13 cm でした（中央値。正解は別の認識モデルの答え）。
 - 腕だけ・脚だけのとき、左右は自動では分からないことが多く、`R?` のように「?」付きで表示します。押すと入れ替わり、選んだ側を覚えます。
 - 衣服で隠れた膝や、画面の外へ続く大腿骨・上腕骨の位置は推測です。
 - 真横（側面）や、カメラに向かって伸ばした腕・脚は、奥行きの推定誤差が大きく精度が落ちます。
@@ -126,7 +127,7 @@ tracking-debug.html         追跡のデバッグ画面（開発者向け）
 - 骨モデル：**BodyParts3D, © The Database Center for Life Science (DBCLS), licensed under CC BY-SA 2.1 JP**（ライフサイエンス統合データベースセンター、CC表示-継承2.1日本）。向き・縮尺の変更、ポリゴン削減、統合などの改変を加えています。改変物（`assets/skeleton.glb`、`assets/rig.json` の幾何データ）も CC BY-SA 2.1 JP です。詳細は `assets/LICENSE-ASSETS.md`。
 - three.js（MIT License）— `vendor/three/LICENSE`
 - MediaPipe Tasks Vision とモデル（Apache License 2.0）— `vendor/mediapipe/`
-- ONNX Runtime Web（MIT License）— `vendor/onnxruntime/LICENSE`
+- ONNX Runtime Web 1.18.0（MIT License）— `vendor/onnxruntime/LICENSE`。1.19 以降はスレッド版しかなく、iPhone では起動時に「RangeError: Out of memory」で止まるため、この版に固定しています
 - 部位モデル `models/limbnet.onnx`：学習に使った画像とモデルは `models/README.md` に記載
 - 関節可動域：日本整形外科学会・日本リハビリテーション医学会「関節可動域表示ならびに測定法」
 - 運動学の参考文献：Inman VT et al. 1944; Poppen & Walker 1976; Ludewig PM et al. 2009; Hallén & Lindahl 1966; Sarrafian 1977; White & Panjabi 1990 など（各関数のコメント参照）。

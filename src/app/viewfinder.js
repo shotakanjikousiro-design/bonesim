@@ -100,6 +100,8 @@ export function describe(res) {
 
 /** the single most useful thing to change, or '' */
 export function coach(res, { part = 'auto', luma = 128, lostMs = 0 } = {}) {
+  const pm = res?.info?.partModel; // without the part model an arm or a leg alone cannot be told from a hand
+  if (part === 'arm' || part === 'leg') { if (pm === 'loading') return '腕・脚の認識を準備しています'; if (pm === 'failed') return 'この端末では腕・脚の認識を起動できませんでした'; }
   if (!res?.detected) {
     if (lostMs < 1500) return '';
     if (luma < 35) return '暗くて認識できません。明るい場所で映してください';

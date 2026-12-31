@@ -110,7 +110,7 @@ export async function createTracker({ video, onResult, options = {} }) {
   const pipeline = createPipeline(options);
   const netLoading = o.limbs ? createLimbNet({ onStatus: status }) : null; netLoading?.catch(() => { /* reported where it is awaited */ });
   const fileset = await getFileset(status);
-  const info = { poseModel: null, handModel: null, faceModel: null, poseDelegate: null, handDelegate: null, faceDelegate: null };
+  const info = { poseModel: null, handModel: null, faceModel: null, poseDelegate: null, handDelegate: null, faceDelegate: null, partModel: o.limbs ? 'loading' : 'off', partError: '' };
 
   let pose = null, hand = null, face = null;
   const costs = { pose: [], total: [] }; // recent milliseconds
@@ -158,11 +158,11 @@ export async function createTracker({ video, onResult, options = {} }) {
   // part model (limbNet.js): decides in 'auto' what is in the picture; tracks single arms and legs
   // (loaded alongside the others; on a slow line tracking starts without it after a while)
   let net = null;
-  if (netLoading) { status('loading part model …'); await Promise.race([netLoading.then((n) => { net = n; }).catch((e) => status(`part model unavailable: ${e.message}`)), new Promise((r) => { setTimeout(r, 15000); })]); }
+  if (netLoading) { status('loading part model …'); await Promise.race([netLoading.then((n) => { net = n; info.partModel = 'ready'; }).catch((e) => { info.partModel = 'failed'; info.partError = String(e.message ?? e); status(`part model unavailable: ${info.partError}`); }), new Promise((r) => { setTimeout(r, 15000); })]); }
   const decider = createSceneDecider(), limbT = createLimbTracker(); let parts = null, netAt = -1e9, epoch = 0;
   const FRESH_MS = 900;
-  /** scene to work on now; without the part model 'auto' behaves as 'body' (hands and face included) */
-  const sceneNow = () => (o.part !== 'auto' ? o.part : net?.ok ? decider.current : 'body');
+  /** scene to work on now; without the part model 'auto', 'arm' and 'leg' behave as 'body' (hands and face included) */
+  const sceneNow = () => (net?.ok ? (o.part !== 'auto' ? o.part : decider.current) : ['hand', 'face'].includes(o.part) ? o.part : 'body');
 
   // GPU sanity check: some machines expose only a software WebGL; CPU (XNNPACK) is then much faster.
   // After that, 'auto' falls back to the light pose model where the standard one is too slow.
@@ -247,22 +247,28 @@ export async function createTracker({ video, onResult, options = {} }) {
 
   /** strictly rising clock: MediaPipe stops for good when a model is given the same time twice */
   const tick = () => { let t = performance.now(); if (t <= lastTs) t = lastTs + 1; lastTs = t; return t; };
-  let failed = 0;
+  let failed = 0, reloads = 0;
   /** a model graph that has failed once keeps failing: load the models again */
   function onError(e) {
-    status(`tracking error: ${e.message ?? e}`); if (++failed < 3 || switching) return; failed = 0; switching = true;
+    status(`tracking error: ${e.message ?? e}`); if (++failed < 3 || switching || reloads >= 2) return; failed = 0; reloads++; switching = true;
     loadPose().then(() => (o.hands ? loadHand() : null)).then(() => (o.face ? loadFace() : null)).catch((q) => status(`reload failed: ${q.message}`)).finally(() => { switching = false; });
   }
 
   // ---------- an arm or a leg on its own ----------
   let back = null, limbNo = 0, bodySeen = null, sideAt = -1e9, askAt = -1e9, handAt = -1e9;
   /** the hand model on a close-up of each arm's hand */
+  let handTrouble = 0, poseTrouble = 0;
+  /** the body model on one picture; its trouble must not stop the limb either */
+  function askPose(src) { if (!pose || poseTrouble > 2) return null; try { const lm = pose.detectForVideo(src, tick()).landmarks?.[0] ?? null; poseTrouble = 0; return lm; } catch (e) { poseTrouble++; status(`tracking error (body): ${e.message ?? e}`); return null; } }
   function armHands(src, t, arms, W, H) {
     const rois = arms.slice(0, 2).filter((T) => T.px.wrist && !T.px.wrist.inferred).map((T, i) => {
       const w = T.px.wrist, h = T.px.hand, e = T.px.elbow; const d = h ? [h.x - w.x, h.y - w.y] : e ? [(w.x - e.x) * 0.33, (w.y - e.y) * 0.33] : [0, 0];
       return { side: i ? 'right' : 'left', cx: w.x + d[0], cy: w.y + d[1], size: Math.max(0.42 * T.scale, 0.08 * Math.max(W, H)) };
     });
-    return rois.length ? cropHands(src, t, rois, W, H) : [];
+    if (!rois.length || handTrouble > 2) return [];
+    try { const r = cropHands(src, t, rois, W, H); handTrouble = 0; return r; } catch (e) { // the arm is shown without fingers rather than not at all
+      status(`tracking error (hand): ${e.message ?? e}`); if (++handTrouble === 3) loadHand().then(() => { handTrouble = 0; }).catch(() => { /* stays off */ }); return [];
+    }
   }
   async function limbStep(scene) {
     const mine = epoch, W = video.videoWidth, H = video.videoHeight; const ts = tick();
@@ -278,7 +284,7 @@ export async function createTracker({ video, onResult, options = {} }) {
     decider.update({ parts: r, body: null, close: !r.full, hand: ts - handAt < 1500 }, o.part);
     // is there a whole person after all? ask the body model now and then, and check its answer close up
     if (o.part === 'auto' && (r.full || scene === 'none') && ts - askAt > (scene === 'none' ? 350 : 1200) && (scene === 'none' || personEvidence(r.evidence) >= 1)) {
-      askAt = ts; const lm = pose.detectForVideo(back, tick()).landmarks?.[0];
+      askAt = ts; const lm = askPose(back);
       if (lm) { const q = await net.detect(back, W, H, bodyRegion(lm, W, H)); if (mine !== epoch || !running) return; if (q) { const body = verifyBody(lm, q, W / H); if (body.ratio >= 0.5) { q.body = body; for (let i = 0; i < 2; i++) decider.update({ parts: q, body }, o.part); parts = q; } } }
     }
     let want = scene === 'none' ? [] : r.limbs.filter((L) => L.type === scene && L.score > (o.part === 'auto' ? 0.26 : 0.2) && !(region && L.extent < 0.12 * region.w)).slice(0, region ? 1 : 2);
@@ -296,7 +302,7 @@ export async function createTracker({ video, onResult, options = {} }) {
     if (bodySeen && ts - bodySeen.ts < 1500) for (const T of tracks) if (!T.sure) { const s = sideFromBody(T, bodySeen.lm, W, H); if (s) limbT.vote(T, s, 0.6); }
     // … and with both legs in view the body model can be asked now and then
     if (scene === 'leg' && tracks.length > 1 && !tracks[0].sure && ts - sideAt > 600) {
-      sideAt = ts; const lm = pose.detectForVideo(back, tick()).landmarks?.[0]; const s = lm ? tracks.slice(0, 2).map((T) => sideFromBody(T, lm, W, H)) : [];
+      sideAt = ts; const lm = askPose(back); const s = lm ? tracks.slice(0, 2).map((T) => sideFromBody(T, lm, W, H)) : [];
       if (s[0] && s[1] && s[0] !== s[1]) { limbT.vote(tracks[0], s[0], 0.3); limbT.vote(tracks[1], s[1], 0.3); }
     }
     const g = fctx(); if (g) { const c = o.frameCanvas; if (c.width !== W || c.height !== H) { c.width = W; c.height = H; } g.drawImage(back, 0, 0, W, H); }

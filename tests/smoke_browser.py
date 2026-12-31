@@ -55,6 +55,16 @@ PROJECT = """(seg) => { const b = window.bonesim, T = b.THREE, v = document.getE
     const c = b.cam.pickCamera({ clientX: v.left + v.width * 0.4, clientY: v.top + v.height * 0.5 }); const m = b.rig.segments[seg].meshes[0];
     m.geometry.computeBoundingBox(); const p = m.geometry.boundingBox.getCenter(new T.Vector3()).applyMatrix4(m.matrixWorld).project(c.camera);
     return [c.rect.left + (p.x + 1) / 2 * c.rect.width, c.rect.top + (1 - p.y) / 2 * c.rect.height]; }"""
+# iPhones refuse the large shared WebAssembly memory that newer ONNX Runtime builds ask for
+NO_SHARED = """{ const M = WebAssembly.Memory; WebAssembly.Memory = function (d) { if (d && d.shared) throw new RangeError('Out of memory'); return new M(d); }; WebAssembly.Memory.prototype = M.prototype; }
+"""
+
+
+def like_iphone(route):
+    r = route.fetch()
+    route.fulfill(response=r, body=NO_SHARED + r.text())
+
+
 failed = []
 
 
@@ -79,6 +89,7 @@ def main():
             ctx = browser.new_context(viewport={'width': w, 'height': h}, device_scale_factor=2 if mobile else 1,
                                       is_mobile=mobile, has_touch=mobile)
             page = ctx.new_page()
+            ctx.route('**/limbWorker.js', like_iphone)
             page.on('console', lambda m: errors.append(f'console.{m.type}: {m.text}') if m.type == 'error' else None)
             page.on('pageerror', lambda e: errors.append(f'pageerror: {e}'))
             page.goto(url)
@@ -188,6 +199,8 @@ def main():
             page.click('#camStart')
             page.wait_for_function("document.body.dataset.state === 'live'", timeout=60000)
             page.wait_for_timeout(15000)
+            info = page.evaluate("(({ partModel, partError }) => [partModel, partError])(window.bonesim.cam.last.info)")
+            check('part model starts although shared memory is refused (iPhone)', info[0] == 'ready', str(info))
             check('no person → hint on screen', page.is_visible('#coach'), page.inner_text('#coach'))
             page.screenshot(path=os.path.join(DOCS, 'screenshot_camera_fakecam.png'))
             page.click('#toSim')

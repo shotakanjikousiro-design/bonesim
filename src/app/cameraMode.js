@@ -27,6 +27,7 @@ export function createCameraMode({ renderer, scene, rig, viewport, video, simCam
   const introCam = new THREE.PerspectiveCamera(24, 1, 0.1, 50);
   const overlay = createOverlay({ rig });
   const demoCanvas = $('demo2d'), frameCanvas = $('camFrame'), shadeCanvas = $('shade'), field = $('field');
+  const BUILD = '2026-12-31.2'; // shown in the settings: tells which version a device is really running
   const prefs = { mix: 70, part: 'auto', ...load(UI_KEY) }; prefs.part = 'auto'; // a part chosen yesterday would puzzle today
 
   let view = { mode: 'none' }, last = null, lastGood = -1e9, lostSince = 0;
@@ -212,8 +213,20 @@ export function createCameraMode({ renderer, scene, rig, viewport, video, simCam
     }
     updateField(res);
     say(coach(res, { part: prefs.part, luma, lostMs: now - lostSince }));
-    if (frames % 15 === 0) $('camFps').textContent = `いまの速さ：毎秒 ${(res.fps ?? 0).toFixed(0)} コマ${res.info ? `（${{ lite: '軽量', full: '標準', heavy: '高精度' }[res.info.poseVariant] ?? ''}モデル、${res.info.poseDelegate === 'GPU' ? 'GPU' : 'CPU'}）` : ''}`;
+    if (frames % 15 === 0) { const t = statusLines(res); $('camFps').textContent = t[0]; $('camPart').textContent = t[1]; }
   }
+
+  /** how the app is doing on this device (settings; copied for a report) */
+  function statusLines(res) {
+    const i = res?.info ?? {}, ms = (v) => (v ? `${Math.round(v)} ミリ秒` : '—');
+    return [`いまの速さ：毎秒 ${(res?.fps ?? 0).toFixed(0)} コマ（${{ lite: '軽量', full: '標準', heavy: '高精度' }[i.poseVariant] ?? ''}モデル、${i.poseDelegate === 'GPU' ? 'GPU' : 'CPU'}）`,
+      `腕・脚の認識：${{ ready: `動作中（1回 ${ms(res?.partMs)}）`, loading: '準備中', failed: `起動できません（${i.partError}）`, off: 'オフ' }[i.partModel] ?? '—'}`,
+      `1コマの処理：${ms(res?.inferenceMs)}、判定：${res?.scene ?? '—'}、選択：${prefs.part}`, `映像：${res?.width ?? 0}×${res?.height ?? 0}、体・手・顔：${[i.poseDelegate, i.handDelegate, i.faceDelegate].map((d) => d ?? '—').join('/')}`, `版：${BUILD}`, navigator.userAgent];
+  }
+  $('camReport').addEventListener('click', async () => {
+    const t = statusLines(last).join('\n'); let ok = false; try { await navigator.clipboard.writeText(t); ok = true; } catch { /* shown instead */ }
+    $('camReportText').hidden = false; $('camReportText').textContent = (ok ? 'コピーしました。\n' : '長押しでコピーしてください。\n') + t;
+  });
 
   // ---------- light field ----------
   /** lowest line for the frame: above the controls when they lie along the bottom edge */

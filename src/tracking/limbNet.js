@@ -9,15 +9,20 @@ const MODEL = new URL('../../models/limbnet.onnx', import.meta.url).href;
 const SIZES = [[160, 256], [192, 224], [192, 192], [224, 192], [256, 160]];
 export const CELL = 4; // input pixels per output cell
 
-export async function createLimbNet({ onStatus } = {}) {
+/** a second try after a moment: on phones memory of a page that has just been closed is given back late */
+export async function createLimbNet(opts = {}) {
+  try { return await startNet(opts); } catch (e) { opts.onStatus?.(`part model: ${e.message}; trying again`); await new Promise((r) => { setTimeout(r, 1200); }); return startNet(opts); }
+}
+
+async function startNet({ onStatus } = {}) {
   const worker = new Worker(new URL('./limbWorker.js', import.meta.url), { type: 'module' });
-  const model = await loadBinary(MODEL); let waiting = null, seq = 0, ms = 0, dead = false;
+  let waiting = null, seq = 0, ms = 0, dead = false; const model = await loadBinary(MODEL).catch((e) => { worker.terminate(); throw e; });
   await new Promise((res, rej) => {
     const timer = setTimeout(() => rej(new Error('timeout')), 60000);
     worker.onerror = (e) => { clearTimeout(timer); rej(new Error(e.message || 'worker failed')); };
     worker.onmessage = ({ data }) => { clearTimeout(timer); if (data.type === 'ready') res(); else rej(new Error(data.message)); };
     const copy = model.buffer.slice(model.byteOffset, model.byteOffset + model.byteLength); worker.postMessage({ type: 'init', model: copy }, [copy]);
-  });
+  }).catch((e) => { worker.terminate(); throw e; });
   worker.onerror = () => { dead = true; waiting?.(null); waiting = null; };
   worker.onmessage = ({ data }) => { if (data.type === 'error') onStatus?.(`part model: ${data.message}`); const w = waiting; waiting = null; w?.(data.type === 'result' ? data : null); };
   const canvas = document.createElement('canvas'); const g = canvas.getContext('2d', { alpha: false, willReadFrequently: true });

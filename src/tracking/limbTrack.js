@@ -49,12 +49,12 @@ export function createLimbTracker({ keepMs = 350, rememberMs = 20000 } = {}) {
       T.jump ||= {}; const shared = Object.keys(px).filter((k) => T.px[k]), med = (a) => a.sort((x, y) => x - y)[a.length >> 1] ?? 0;
       const mx = med(shared.map((k) => px[k].x - T.px[k].x)), my = med(shared.map((k) => px[k].y - T.px[k].y)); // the limb as a whole has moved by this much
       for (const [k, p] of Object.entries(px)) {
-        const F = (T.f[k] ||= filt({ minCutoff: 1.0, beta: 30, dCutoff: 3 })); const old = T.px[k];
+        const F = (T.f[k] ||= filt({ minCutoff: 1.5, beta: 40, dCutoff: 4 })); const old = T.px[k];
         if (t - (T.seenAt[k] ?? -1e9) > keepMs) F.reset();
         else if (old && Math.hypot(old.x + mx - p.x, old.y + my - p.y) > 0.1 * T.scale) { // two candidates taking turns: a joint moves over only after it was seen there three times
           const j = T.jump[k]; T.jump[k] = j && dist(j, p) < 0.08 * T.scale ? { x: p.x, y: p.y, n: j.n + 1 } : { x: p.x, y: p.y, n: 1 }; if (T.jump[k].n < 3) continue; F.reset(); delete T.jump[k];
         } else delete T.jump[k];
-        const q = F.filter([p.x, p.y], now, p.inferred ? 0.35 : clamp(0.35 + p.s, 0.4, 1), T.scale); T.seenAt[k] = t; next[k] = { x: q[0], y: q[1], s: p.s, inferred: p.inferred, cut: p.cut };
+        const q = F.filter([p.x, p.y], now, p.inferred ? 0.35 : clamp(0.7 + p.s, 0.75, 1), T.scale); T.seenAt[k] = t; next[k] = { x: q[0], y: q[1], s: p.s, inferred: p.inferred, cut: p.cut };
       }
       // a joint missed in this frame moves along with the rest of the limb for a moment
       const both = Object.keys(next).filter((k) => T.px[k]); const dx = both.reduce((a, k) => a + next[k].x - T.px[k].x, 0) / (both.length || 1), dy = both.reduce((a, k) => a + next[k].y - T.px[k].y, 0) / (both.length || 1);
